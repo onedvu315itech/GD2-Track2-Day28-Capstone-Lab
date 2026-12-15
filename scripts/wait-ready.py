@@ -33,6 +33,8 @@ HEALTHCHECK_SERVICES = frozenset(
         "mcp-knowledge",
         "mcp-actions",
         "research-agent",
+        "sandbox-runner",
+        "agent-api",
     }
 )
 

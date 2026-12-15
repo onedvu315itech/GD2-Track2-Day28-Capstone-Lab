@@ -1,5 +1,5 @@
 PYTHON ?= python
-CP ?= 4
+CP ?= 5
 
 .PHONY: models up stop status verify test
 
@@ -9,7 +9,8 @@ models:
 up:
 	$(PYTHON) scripts/init-env.py
 	$(PYTHON) scripts/generate-data.py
-	docker compose up -d
+	docker image inspect python:3.12-slim >/dev/null 2>&1 || docker pull python:3.12-slim
+	docker compose up -d --build
 	$(PYTHON) scripts/wait-ready.py
 	$(PYTHON) scripts/bootstrap-litellm.py
 	$(PYTHON) scripts/seed-db.py

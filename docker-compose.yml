@@ -557,3 +557,78 @@ services:
       timeout: 5s
       retries: 18
       start_period: 15s
+
+  sandbox-runner:
+    image: vin-day28-sandbox-runner:latest
+    build:
+      context: ./services
+      dockerfile: sandbox-runner/Dockerfile
+    restart: unless-stopped
+    mem_limit: 384m
+    networks:
+      - sandbox-net
+      - obs-net
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      SANDBOX_TOKEN: ${SANDBOX_TOKEN}
+      SANDBOX_IMAGE: python:3.12-slim
+      SANDBOX_TIMEOUT_SECONDS: "10"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 15s
+
+  agent-api:
+    image: vin-day28-agent-api:latest
+    build:
+      context: ./services
+      dockerfile: agent-api/Dockerfile
+    restart: unless-stopped
+    mem_limit: 512m
+    networks:
+      - core-net
+      - agents-net
+      - sandbox-net
+      - obs-net
+    ports:
+      - "127.0.0.1:28101:8000"
+    volumes:
+      - ./.work:/work:ro
+    environment:
+      JWT_SECRET: ${JWT_SECRET}
+      ANALYST_PASSWORD: ${ANALYST_PASSWORD}
+      VIEWER_PASSWORD: ${VIEWER_PASSWORD}
+      LITELLM_URL: http://litellm:4000
+      LITELLM_KEYS_FILE: /work/litellm-keys.env
+      SANDBOX_URL: http://sandbox-runner:8000
+      SANDBOX_TOKEN: ${SANDBOX_TOKEN}
+      RESEARCH_AGENT_URL: http://research-agent:8000
+      A2A_TOKEN: ${A2A_TOKEN}
+      AGENT_DB_URL: postgresql://agent_state:${AGENT_DB_PASSWORD}@postgres:5432/agent
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      litellm:
+        condition: service_healthy
+      mcp-data:
+        condition: service_healthy
+      mcp-knowledge:
+        condition: service_healthy
+      mcp-actions:
+        condition: service_healthy
+      research-agent:
+        condition: service_healthy
+      sandbox-runner:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 20s
