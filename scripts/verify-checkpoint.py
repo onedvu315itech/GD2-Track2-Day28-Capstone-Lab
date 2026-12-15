@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Checkpoint 1, 2 & 3 Infrastructure and write redacted evidence files."""
+"""Verify Checkpoint 1, 2, 3 & 4 Infrastructure and write redacted evidence files."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,7 @@ DEFAULT_KEYS_FILE = REPO_ROOT / ".work" / "litellm-keys.env"
 DEFAULT_EVIDENCE_FILE = REPO_ROOT / "evidence" / "cp1-core.txt"
 DEFAULT_CP2_EVIDENCE_FILE = REPO_ROOT / "evidence" / "cp2-cdc.txt"
 DEFAULT_CP3_EVIDENCE_FILE = REPO_ROOT / "evidence" / "cp3-lakehouse.txt"
+DEFAULT_CP4_EVIDENCE_FILE = REPO_ROOT / "evidence" / "cp4-mcp-a2a.txt"
 DEFAULT_DOCS_FILE = REPO_ROOT / "data" / "documents.json"
 
 MINIO_URL = "http://127.0.0.1:28103"
@@ -37,9 +39,23 @@ LITELLM_URL = "http://127.0.0.1:28108"
 CONNECT_URL = "http://127.0.0.1:28115"
 PIPELINE_URL = "http://127.0.0.1:28116"
 AIRFLOW_URL = "http://127.0.0.1:28102"
+RESEARCH_AGENT_URL = "http://127.0.0.1:28111"
+MCP_DATA_URL = "http://127.0.0.1:28112"
+MCP_KNOWLEDGE_URL = "http://127.0.0.1:28113"
+MCP_ACTIONS_URL = "http://127.0.0.1:28114"
 CONNECTOR_NAME = "vin-day28-pg-cdc"
 DAG_CDC_ID = "dag_lakehouse_cdc"
 DAG_DOCS_ID = "dag_documents_qdrant"
+CP4_EXPECTED_TOOLS: tuple[str, ...] = (
+    "describe_dataset",
+    "read_crm",
+    "read_erp",
+    "query_gold",
+    "get_lineage",
+    "search_documents",
+    "get_document",
+    "create_credit_request",
+)
 
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
@@ -48,6 +64,7 @@ REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(Basic\s+)[A-Za-z0-9+/=]+"), r"\1[REDACTED]"),
     (re.compile(r"(api-key:\s*)[^\s\"']+", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "[REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED]"),
     (re.compile(r"(postgresql://)[^:\s]+:[^@\s]+@"), r"\1[REDACTED]@"),
     (re.compile(r"(Credential=)[^/,\s]+"), r"\1[REDACTED]"),
     (re.compile(r"(Signature=)[0-9a-fA-F]+"), r"\1[REDACTED]"),
@@ -2080,6 +2097,887 @@ def run_checkpoint_3(
     )
 
 
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def mint_jwt(
+    sub: str,
+    role: str,
+    secret: str,
+    ttl_seconds: int = 120,
+    now_ts: int | None = None,
+) -> str:
+    """Mint an HS256 JWT (iss='vin-day28') using Python stdlib only."""
+    iat = int(time.time()) if now_ts is None else int(now_ts)
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "iss": "vin-day28",
+        "sub": sub,
+        "role": role,
+        "iat": iat,
+        "exp": iat + int(ttl_seconds),
+    }
+    header_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{header_b64}.{payload_b64}"
+    sig = hmac.new(secret.encode("utf-8"), signing_input.encode("ascii"), hashlib.sha256).digest()
+    return f"{signing_input}.{_b64url_encode(sig)}"
+
+
+def parse_mcp_sse_or_json(body: str) -> dict[str, Any]:
+    """Parse an MCP Streamable HTTP response body (JSON or text/event-stream SSE)."""
+    text = body.strip()
+    if not text:
+        return {}
+
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            pass
+
+    candidates: list[dict[str, Any]] = []
+    data_lines: list[str] = []
+
+    def _flush() -> None:
+        if not data_lines:
+            return
+        chunk = "\n".join(data_lines).strip()
+        data_lines.clear()
+        if not chunk or chunk == "[DONE]":
+            return
+        try:
+            obj = json.loads(chunk)
+        except json.JSONDecodeError:
+            return
+        if isinstance(obj, dict):
+            candidates.append(obj)
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            _flush()
+            continue
+        if line.startswith("data:"):
+            data_lines.append(line[len("data:") :].lstrip())
+    _flush()
+
+    for obj in reversed(candidates):
+        if "result" in obj or "error" in obj:
+            return obj
+    return candidates[-1] if candidates else {}
+
+
+def _http_post_with_headers(
+    url: str,
+    headers: dict[str, str],
+    json_body: dict[str, Any],
+    timeout: float = 30.0,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> tuple[int, str, dict[str, str]]:
+    req_headers = dict(headers)
+    req_headers.setdefault("Content-Type", "application/json")
+    data = json.dumps(json_body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None)
+            if status is None and hasattr(resp, "getcode"):
+                status = resp.getcode()
+            body = resp.read().decode("utf-8", errors="replace")
+            raw_hdrs = getattr(resp, "headers", None)
+            resp_headers = (
+                {str(k).lower(): str(v) for k, v in raw_hdrs.items()}
+                if raw_hdrs is not None and hasattr(raw_hdrs, "items")
+                else {}
+            )
+            return int(status), body, resp_headers
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raw_hdrs = getattr(exc, "headers", None)
+        resp_headers = (
+            {str(k).lower(): str(v) for k, v in raw_hdrs.items()}
+            if raw_hdrs is not None and hasattr(raw_hdrs, "items")
+            else {}
+        )
+        return int(exc.code), body, resp_headers
+
+
+def mcp_jsonrpc_call(
+    url: str,
+    method: str,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 30.0,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> tuple[int, dict[str, Any], str]:
+    """Send a Streamable HTTP MCP JSON-RPC 2.0 POST, handling JSON, SSE, and optional session init."""
+    req_headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    if headers:
+        req_headers.update(headers)
+
+    payload: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params if params is not None else {},
+    }
+    status, body, _ = _http_post_with_headers(url, req_headers, payload, timeout=timeout, urlopen=urlopen)
+
+    # Automatic fallback if the MCP server requires stateful initialize + Mcp-Session-Id.
+    if status == 400 and "session" in body.lower():
+        init_payload = {
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "verify-checkpoint", "version": "1.0.0"},
+            },
+        }
+        init_st, _, init_hdrs = _http_post_with_headers(
+            url, req_headers, init_payload, timeout=timeout, urlopen=urlopen
+        )
+        if init_st == 200:
+            sess_headers = dict(req_headers)
+            sess_id = init_hdrs.get("mcp-session-id")
+            if sess_id:
+                sess_headers["Mcp-Session-Id"] = sess_id
+            _http_post_with_headers(
+                url,
+                sess_headers,
+                {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+                timeout=timeout,
+                urlopen=urlopen,
+            )
+            status, body, _ = _http_post_with_headers(
+                url, sess_headers, payload, timeout=timeout, urlopen=urlopen
+            )
+
+    return status, parse_mcp_sse_or_json(body), body
+
+
+def extract_mcp_tool_result(rpc_data: dict[str, Any]) -> tuple[bool, Any, str]:
+    """Extract (is_error, parsed_payload, raw_text) from an MCP tools/call JSON-RPC response."""
+    if not isinstance(rpc_data, dict):
+        return True, None, ""
+    if rpc_data.get("error"):
+        err = rpc_data["error"]
+        return True, err, json.dumps(err, ensure_ascii=False)
+
+    res = rpc_data.get("result")
+    if not isinstance(res, dict):
+        return False, res, ""
+
+    is_err = bool(res.get("isError", False))
+    content = res.get("content") or []
+    texts: list[str] = []
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                texts.append(item["text"])
+    raw_text = "\n".join(texts).strip()
+
+    structured = res.get("structuredContent")
+    if structured is not None:
+        if isinstance(structured, dict) and set(structured.keys()) == {"result"}:
+            return is_err, structured["result"], raw_text
+        return is_err, structured, raw_text
+
+    if len(texts) == 1:
+        try:
+            return is_err, json.loads(texts[0]), raw_text
+        except json.JSONDecodeError:
+            return is_err, texts[0], raw_text
+    if len(texts) > 1:
+        parsed_list: list[Any] = []
+        all_json = True
+        for chunk in texts:
+            try:
+                parsed_list.append(json.loads(chunk))
+            except json.JSONDecodeError:
+                all_json = False
+                break
+        if all_json:
+            return is_err, parsed_list, raw_text
+        return is_err, raw_text, raw_text
+
+    return is_err, res, raw_text
+
+
+_DENY_KEYWORDS = (
+    "forbidden",
+    "denied",
+    "unauthorized",
+    "not allowed",
+    "permission",
+    "insufficient",
+    "403",
+    "401",
+    "không có quyền",
+    "từ chối",
+)
+
+
+def is_mcp_denied(status_code: int, rpc_data: dict[str, Any], raw_body: str = "") -> bool:
+    """Return True if an MCP call was denied due to RBAC/auth (not an unrelated crash)."""
+    if status_code in (401, 403):
+        return True
+    if not isinstance(rpc_data, dict):
+        return False
+    err = rpc_data.get("error")
+    if err:
+        err_str = json.dumps(err, ensure_ascii=False).lower() if isinstance(err, dict) else str(err).lower()
+        code = err.get("code") if isinstance(err, dict) else None
+        if code in (401, 403, -32001, -32003) or any(kw in err_str for kw in _DENY_KEYWORDS):
+            return True
+    is_err, payload, raw_text = extract_mcp_tool_result(rpc_data)
+    combined = f"{raw_text} {json.dumps(payload, ensure_ascii=False) if isinstance(payload, (dict, list)) else str(payload)} {raw_body}".lower()
+    if is_err and any(kw in combined for kw in _DENY_KEYWORDS):
+        return True
+    if isinstance(payload, dict) and payload.get("error"):
+        if any(kw in str(payload.get("error")).lower() for kw in _DENY_KEYWORDS):
+            return True
+    return False
+
+
+def match_mcp_tool_name(listed_names: list[str], short_name: str) -> str | None:
+    """Match an expected short tool name against exact or server-prefixed MCP tool names."""
+    for name in listed_names:
+        if name == short_name:
+            return name
+    for name in listed_names:
+        if (
+            name.endswith(f"-{short_name}")
+            or name.endswith(f"_{short_name}")
+            or name.endswith(f"/{short_name}")
+            or name.endswith(f".{short_name}")
+        ):
+            return name
+    return None
+
+
+def _extract_docs_list(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    if isinstance(payload, dict):
+        for key in ("documents", "results", "hits", "items", "result"):
+            val = payload.get(key)
+            if isinstance(val, list):
+                return [item for item in val if isinstance(item, dict)]
+            if isinstance(val, dict):
+                nested = _extract_docs_list(val)
+                if nested:
+                    return nested
+        if any(k in payload for k in ("doc_id", "id", "title", "content")):
+            return [payload]
+    return []
+
+
+def check_cp4_litellm_mcp_tools_list(
+    env_vals: dict[str, str],
+    keys_vals: dict[str, str],
+    litellm_url: str = LITELLM_URL,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> CheckResult:
+    """CP4 Check 1: LiteLLM /mcp tools/list exposes all 8 tools from the 3 MCP servers."""
+    name = "Check 1: LiteLLM /mcp tools/list exposes all 8 tools"
+    agent_key = keys_vals.get("LITELLM_KEY_AGENT_API", "")
+    jwt_secret = env_vals.get("JWT_SECRET", "")
+    if not agent_key or not jwt_secret:
+        return CheckResult(
+            name=name,
+            passed=False,
+            details=["Missing LITELLM_KEY_AGENT_API in .work/litellm-keys.env or JWT_SECRET in .env"],
+        )
+
+    analyst_jwt = mint_jwt("verify-analyst", "analyst", jwt_secret, ttl_seconds=120)
+    headers = {
+        "Authorization": f"Bearer {agent_key}",
+        "x-mcp-mcp_data-authorization": f"Bearer {analyst_jwt}",
+        "x-mcp-mcp_knowledge-authorization": f"Bearer {analyst_jwt}",
+        "x-mcp-mcp_actions-authorization": f"Bearer {analyst_jwt}",
+    }
+    try:
+        st, rpc_data, raw = mcp_jsonrpc_call(
+            f"{litellm_url.rstrip('/')}/mcp",
+            "tools/list",
+            {},
+            headers=headers,
+            timeout=30.0,
+            urlopen=urlopen,
+        )
+    except Exception as exc:
+        return CheckResult(name=name, passed=False, details=[f"POST /mcp tools/list failed: {exc}"])
+
+    tools_raw = (rpc_data.get("result") or {}).get("tools") if isinstance(rpc_data.get("result"), dict) else None
+    tool_names = [
+        str(t.get("name"))
+        for t in (tools_raw or [])
+        if isinstance(t, dict) and t.get("name")
+    ]
+    matched: dict[str, str] = {}
+    missing: list[str] = []
+    for short in CP4_EXPECTED_TOOLS:
+        found = match_mcp_tool_name(tool_names, short)
+        if found:
+            matched[short] = found
+        else:
+            missing.append(short)
+
+    passed = st == 200 and len(missing) == 0
+    details = [
+        f"POST {litellm_url.rstrip('/')}/mcp tools/list -> HTTP {st}, total_tools={len(tool_names)}",
+        f"Matched tools ({len(matched)}/{len(CP4_EXPECTED_TOOLS)}): {matched}",
+    ]
+    if missing:
+        details.append(f"Missing tools: {missing}; listed={tool_names}; raw={raw[:250]}")
+    return CheckResult(name=name, passed=passed, details=details)
+
+
+def check_cp4_two_layer_rbac(
+    env_vals: dict[str, str],
+    keys_vals: dict[str, str],
+    mcp_data_url: str = MCP_DATA_URL,
+    litellm_url: str = LITELLM_URL,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> CheckResult:
+    """CP4 Check 2: Two-layer RBAC directly on mcp-data and via LiteLLM /mcp JWT forwarding."""
+    name = "Check 2: Two-layer RBAC (direct mcp-data & LiteLLM /mcp forwarding)"
+    agent_key = keys_vals.get("LITELLM_KEY_AGENT_API", "")
+    jwt_secret = env_vals.get("JWT_SECRET", "")
+    if not agent_key or not jwt_secret:
+        return CheckResult(
+            name=name,
+            passed=False,
+            details=["Missing LITELLM_KEY_AGENT_API in .work/litellm-keys.env or JWT_SECRET in .env"],
+        )
+
+    viewer_jwt = mint_jwt("verify-viewer", "viewer", jwt_secret, ttl_seconds=120)
+    analyst_jwt = mint_jwt("verify-analyst", "analyst", jwt_secret, ttl_seconds=120)
+    direct_url = f"{mcp_data_url.rstrip('/')}/mcp"
+    gw_url = f"{litellm_url.rstrip('/')}/mcp"
+    details: list[str] = []
+
+    # 1. Direct mcp-data: viewer calling read_erp must be denied.
+    st_v_erp, rpc_v_erp, raw_v_erp = mcp_jsonrpc_call(
+        direct_url,
+        "tools/call",
+        {"name": "read_erp", "arguments": {"account_id": "C-1001", "kind": "orders", "limit": 5}},
+        headers={"Authorization": f"Bearer {viewer_jwt}"},
+        urlopen=urlopen,
+    )
+    direct_viewer_erp_denied = is_mcp_denied(st_v_erp, rpc_v_erp, raw_v_erp)
+    details.append(
+        f"Direct viewer read_erp -> HTTP {st_v_erp}, denied={direct_viewer_erp_denied}"
+    )
+
+    # 2. Direct mcp-data: viewer calling read_crm(C-1001) must succeed.
+    st_v_crm, rpc_v_crm, raw_v_crm = mcp_jsonrpc_call(
+        direct_url,
+        "tools/call",
+        {"name": "read_crm", "arguments": {"account_id": "C-1001"}},
+        headers={"Authorization": f"Bearer {viewer_jwt}"},
+        urlopen=urlopen,
+    )
+    v_crm_err, v_crm_payload, _ = extract_mcp_tool_result(rpc_v_crm)
+    direct_viewer_crm_ok = (
+        st_v_crm == 200
+        and not v_crm_err
+        and not is_mcp_denied(st_v_crm, rpc_v_crm, raw_v_crm)
+        and "C-1001" in json.dumps(v_crm_payload, ensure_ascii=False)
+    )
+    details.append(
+        f"Direct viewer read_crm(C-1001) -> HTTP {st_v_crm}, ok={direct_viewer_crm_ok}"
+    )
+
+    # 3. Direct mcp-data: analyst calling read_erp(C-1001, orders, 5) must succeed.
+    st_a_erp, rpc_a_erp, raw_a_erp = mcp_jsonrpc_call(
+        direct_url,
+        "tools/call",
+        {"name": "read_erp", "arguments": {"account_id": "C-1001", "kind": "orders", "limit": 5}},
+        headers={"Authorization": f"Bearer {analyst_jwt}"},
+        urlopen=urlopen,
+    )
+    a_erp_err, a_erp_payload, _ = extract_mcp_tool_result(rpc_a_erp)
+    direct_analyst_erp_ok = (
+        st_a_erp == 200
+        and not a_erp_err
+        and not is_mcp_denied(st_a_erp, rpc_a_erp, raw_a_erp)
+        and a_erp_payload is not None
+    )
+    details.append(
+        f"Direct analyst read_erp(C-1001) -> HTTP {st_a_erp}, ok={direct_analyst_erp_ok}"
+    )
+
+    # Discover exact LiteLLM-registered tool name for read_erp (defaulting to mcp_data-read_erp).
+    gw_erp_tool = "mcp_data-read_erp"
+    try:
+        st_list, rpc_list, _ = mcp_jsonrpc_call(
+            gw_url,
+            "tools/list",
+            {},
+            headers={
+                "Authorization": f"Bearer {agent_key}",
+                "x-mcp-mcp_data-authorization": f"Bearer {analyst_jwt}",
+            },
+            urlopen=urlopen,
+        )
+        if st_list == 200 and isinstance(rpc_list.get("result"), dict):
+            listed = [
+                str(t.get("name"))
+                for t in (rpc_list["result"].get("tools") or [])
+                if isinstance(t, dict) and t.get("name")
+            ]
+            discovered = match_mcp_tool_name(listed, "read_erp")
+            if discovered:
+                gw_erp_tool = discovered
+    except Exception:
+        pass
+
+    # 4. LiteLLM /mcp: viewer JWT forwarded on mcp_data-read_erp must be denied.
+    st_gw_v, rpc_gw_v, raw_gw_v = mcp_jsonrpc_call(
+        gw_url,
+        "tools/call",
+        {"name": gw_erp_tool, "arguments": {"account_id": "C-1001", "kind": "orders", "limit": 5}},
+        headers={
+            "Authorization": f"Bearer {agent_key}",
+            "x-mcp-mcp_data-authorization": f"Bearer {viewer_jwt}",
+        },
+        urlopen=urlopen,
+    )
+    gw_viewer_erp_denied = is_mcp_denied(st_gw_v, rpc_gw_v, raw_gw_v)
+    details.append(
+        f"LiteLLM /mcp {gw_erp_tool} (viewer JWT) -> HTTP {st_gw_v}, denied={gw_viewer_erp_denied}"
+    )
+
+    # 5. LiteLLM /mcp: analyst JWT forwarded on mcp_data-read_erp must succeed.
+    st_gw_a, rpc_gw_a, raw_gw_a = mcp_jsonrpc_call(
+        gw_url,
+        "tools/call",
+        {"name": gw_erp_tool, "arguments": {"account_id": "C-1001", "kind": "orders", "limit": 5}},
+        headers={
+            "Authorization": f"Bearer {agent_key}",
+            "x-mcp-mcp_data-authorization": f"Bearer {analyst_jwt}",
+        },
+        urlopen=urlopen,
+    )
+    gw_a_err, gw_a_payload, _ = extract_mcp_tool_result(rpc_gw_a)
+    gw_analyst_erp_ok = (
+        st_gw_a == 200
+        and not gw_a_err
+        and not is_mcp_denied(st_gw_a, rpc_gw_a, raw_gw_a)
+        and gw_a_payload is not None
+    )
+    details.append(
+        f"LiteLLM /mcp {gw_erp_tool} (analyst JWT) -> HTTP {st_gw_a}, ok={gw_analyst_erp_ok}"
+    )
+
+    passed = all(
+        [
+            direct_viewer_erp_denied,
+            direct_viewer_crm_ok,
+            direct_analyst_erp_ok,
+            gw_viewer_erp_denied,
+            gw_analyst_erp_ok,
+        ]
+    )
+    return CheckResult(name=name, passed=passed, details=details)
+
+
+def check_cp4_qdrant_rbac_knowledge(
+    env_vals: dict[str, str],
+    mcp_knowledge_url: str = MCP_KNOWLEDGE_URL,
+    docs_file: Path = DEFAULT_DOCS_FILE,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> CheckResult:
+    """CP4 Check 3: Qdrant RBAC filtering via mcp-knowledge search_documents & get_document."""
+    name = "Check 3: Qdrant RBAC filtering via mcp-knowledge"
+    jwt_secret = env_vals.get("JWT_SECRET", "")
+    if not jwt_secret:
+        return CheckResult(name=name, passed=False, details=["Missing JWT_SECRET in .env"])
+    if not docs_file.is_file():
+        return CheckResult(name=name, passed=False, details=[f"Missing documents file: {docs_file}"])
+
+    try:
+        parsed_docs = json.loads(docs_file.read_text(encoding="utf-8"))
+        docs = parsed_docs if isinstance(parsed_docs, list) else parsed_docs.get("documents", [])
+    except Exception as exc:
+        return CheckResult(name=name, passed=False, details=[f"Failed to read {docs_file}: {exc}"])
+
+    analyst_docs = [d for d in docs if isinstance(d, dict) and str(d.get("min_role", "")).lower() == "analyst"]
+    if not analyst_docs:
+        return CheckResult(name=name, passed=False, details=["No min_role='analyst' doc found in documents.json"])
+
+    target_doc = analyst_docs[0]
+    target_doc_id = str(target_doc.get("id") or target_doc.get("doc_id") or "")
+    target_query = str(target_doc.get("title") or target_doc_id)
+    privileged_ids = {
+        str(d.get("id") or d.get("doc_id") or "")
+        for d in docs
+        if isinstance(d, dict) and str(d.get("min_role", "")).lower() in ("analyst", "admin")
+    }
+    admin_ids = {
+        str(d.get("id") or d.get("doc_id") or "")
+        for d in docs
+        if isinstance(d, dict) and str(d.get("min_role", "")).lower() == "admin"
+    }
+
+    viewer_jwt = mint_jwt("verify-viewer", "viewer", jwt_secret, ttl_seconds=120)
+    analyst_jwt = mint_jwt("verify-analyst", "analyst", jwt_secret, ttl_seconds=120)
+    url = f"{mcp_knowledge_url.rstrip('/')}/mcp"
+    details: list[str] = [f"Selected dynamic analyst doc: id={target_doc_id}, query={target_query!r}"]
+
+    # 1. viewer search_documents must return ZERO analyst/admin docs.
+    st_vs, rpc_vs, _ = mcp_jsonrpc_call(
+        url,
+        "tools/call",
+        {"name": "search_documents", "arguments": {"query": target_query, "top_k": 5}},
+        headers={"Authorization": f"Bearer {viewer_jwt}"},
+        urlopen=urlopen,
+    )
+    vs_err, vs_payload, _ = extract_mcp_tool_result(rpc_vs)
+    viewer_hits = _extract_docs_list(vs_payload)
+    viewer_leaked = [
+        str(h.get("doc_id") or h.get("id") or "")
+        for h in viewer_hits
+        if str(h.get("min_role", "")).lower() in ("analyst", "admin")
+        or str(h.get("doc_id") or h.get("id") or "") in privileged_ids
+    ]
+    viewer_search_ok = st_vs == 200 and not vs_err and len(viewer_leaked) == 0
+    details.append(
+        f"viewer search_documents -> HTTP {st_vs}, hits={len(viewer_hits)}, leaked_privileged={viewer_leaked}"
+    )
+
+    # 2. analyst search_documents must see analyst doc(s) and ZERO admin docs.
+    st_as, rpc_as, _ = mcp_jsonrpc_call(
+        url,
+        "tools/call",
+        {"name": "search_documents", "arguments": {"query": target_query, "top_k": 5}},
+        headers={"Authorization": f"Bearer {analyst_jwt}"},
+        urlopen=urlopen,
+    )
+    as_err, as_payload, _ = extract_mcp_tool_result(rpc_as)
+    analyst_hits = _extract_docs_list(as_payload)
+    analyst_hit_ids = [str(h.get("doc_id") or h.get("id") or "") for h in analyst_hits]
+    analyst_saw_priv = any(
+        str(h.get("min_role", "")).lower() == "analyst" or str(h.get("doc_id") or h.get("id") or "") == target_doc_id
+        for h in analyst_hits
+    )
+    analyst_leaked_admin = [
+        str(h.get("doc_id") or h.get("id") or "")
+        for h in analyst_hits
+        if str(h.get("min_role", "")).lower() == "admin"
+        or str(h.get("doc_id") or h.get("id") or "") in admin_ids
+    ]
+    analyst_search_ok = st_as == 200 and not as_err and analyst_saw_priv and len(analyst_leaked_admin) == 0
+    details.append(
+        f"analyst search_documents -> HTTP {st_as}, hits={analyst_hit_ids}, "
+        f"saw_analyst_doc={analyst_saw_priv}, leaked_admin={analyst_leaked_admin}"
+    )
+
+    # 3. viewer get_document(analyst_doc_id) must be denied.
+    st_vg, rpc_vg, raw_vg = mcp_jsonrpc_call(
+        url,
+        "tools/call",
+        {"name": "get_document", "arguments": {"doc_id": target_doc_id}},
+        headers={"Authorization": f"Bearer {viewer_jwt}"},
+        urlopen=urlopen,
+    )
+    viewer_get_denied = is_mcp_denied(st_vg, rpc_vg, raw_vg)
+    details.append(f"viewer get_document({target_doc_id}) -> HTTP {st_vg}, denied={viewer_get_denied}")
+
+    # 4. analyst get_document(analyst_doc_id) must succeed.
+    st_ag, rpc_ag, raw_ag = mcp_jsonrpc_call(
+        url,
+        "tools/call",
+        {"name": "get_document", "arguments": {"doc_id": target_doc_id}},
+        headers={"Authorization": f"Bearer {analyst_jwt}"},
+        urlopen=urlopen,
+    )
+    ag_err, ag_payload, _ = extract_mcp_tool_result(rpc_ag)
+    analyst_get_ok = (
+        st_ag == 200
+        and not ag_err
+        and not is_mcp_denied(st_ag, rpc_ag, raw_ag)
+        and target_doc_id in json.dumps(ag_payload, ensure_ascii=False)
+    )
+    details.append(f"analyst get_document({target_doc_id}) -> HTTP {st_ag}, ok={analyst_get_ok}")
+
+    passed = viewer_search_ok and analyst_search_ok and viewer_get_denied and analyst_get_ok
+    return CheckResult(name=name, passed=passed, details=details)
+
+
+def check_cp4_idempotent_credit_request(
+    env_vals: dict[str, str],
+    mcp_actions_url: str = MCP_ACTIONS_URL,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+    psql_exec_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> CheckResult:
+    """CP4 Check 4: RBAC & idempotent create_credit_request via mcp-actions + Postgres row count == 1."""
+    name = "Check 4: Idempotent create_credit_request via mcp-actions"
+    jwt_secret = env_vals.get("JWT_SECRET", "")
+    pg_admin_pw = env_vals.get("PG_ADMIN_PASSWORD", "")
+    if not jwt_secret or not pg_admin_pw:
+        return CheckResult(
+            name=name,
+            passed=False,
+            details=["Missing JWT_SECRET or PG_ADMIN_PASSWORD in .env"],
+        )
+
+    psql_fn = psql_exec_fn or _psql_exec
+    viewer_jwt = mint_jwt("verify-viewer", "viewer", jwt_secret, ttl_seconds=120)
+    analyst_jwt = mint_jwt("verify-analyst", "analyst", jwt_secret, ttl_seconds=120)
+    url = f"{mcp_actions_url.rstrip('/')}/mcp"
+    idem_key = f"cp4-verify-{int(time.time())}-{uuid.uuid4().hex[:8]}"
+    call_args = {
+        "account_id": "C-1001",
+        "requested_vnd": 150000000,
+        "reason": "CP4 verify idempotency",
+        "idempotency_key": idem_key,
+    }
+    details: list[str] = [f"idempotency_key={idem_key}"]
+
+    # 1. viewer must be denied.
+    st_v, rpc_v, raw_v = mcp_jsonrpc_call(
+        url,
+        "tools/call",
+        {"name": "create_credit_request", "arguments": call_args},
+        headers={"Authorization": f"Bearer {viewer_jwt}"},
+        urlopen=urlopen,
+    )
+    viewer_denied = is_mcp_denied(st_v, rpc_v, raw_v)
+    details.append(f"viewer create_credit_request -> HTTP {st_v}, denied={viewer_denied}")
+
+    first_ok = False
+    second_ok = False
+    pg_count_ok = False
+    first_req_id = ""
+    try:
+        # 2. analyst first call -> created=True, idempotent_replay=False.
+        st_1, rpc_1, _ = mcp_jsonrpc_call(
+            url,
+            "tools/call",
+            {"name": "create_credit_request", "arguments": call_args},
+            headers={"Authorization": f"Bearer {analyst_jwt}"},
+            urlopen=urlopen,
+        )
+        err_1, payload_1, _ = extract_mcp_tool_result(rpc_1)
+        if st_1 == 200 and not err_1 and isinstance(payload_1, dict):
+            first_req_id = str(payload_1.get("request_id") or "")
+            first_ok = (
+                first_req_id.startswith("R-")
+                and payload_1.get("created") is True
+                and payload_1.get("idempotent_replay") is False
+            )
+        details.append(
+            f"analyst call #1 -> HTTP {st_1}, request_id={first_req_id!r}, "
+            f"created={payload_1.get('created') if isinstance(payload_1, dict) else None}, "
+            f"idempotent_replay={payload_1.get('idempotent_replay') if isinstance(payload_1, dict) else None}"
+        )
+
+        # 3. analyst second call with same idempotency_key -> same request_id, created=False, idempotent_replay=True.
+        st_2, rpc_2, _ = mcp_jsonrpc_call(
+            url,
+            "tools/call",
+            {"name": "create_credit_request", "arguments": call_args},
+            headers={"Authorization": f"Bearer {analyst_jwt}"},
+            urlopen=urlopen,
+        )
+        err_2, payload_2, _ = extract_mcp_tool_result(rpc_2)
+        second_req_id = str(payload_2.get("request_id") or "") if isinstance(payload_2, dict) else ""
+        if st_2 == 200 and not err_2 and isinstance(payload_2, dict):
+            second_ok = (
+                bool(first_req_id)
+                and second_req_id == first_req_id
+                and payload_2.get("created") is False
+                and payload_2.get("idempotent_replay") is True
+            )
+        details.append(
+            f"analyst call #2 -> HTTP {st_2}, request_id={second_req_id!r}, "
+            f"created={payload_2.get('created') if isinstance(payload_2, dict) else None}, "
+            f"idempotent_replay={payload_2.get('idempotent_replay') if isinstance(payload_2, dict) else None}"
+        )
+
+        # 4. Postgres has exactly 1 row for idempotency_key.
+        cnt_proc = psql_fn(
+            "postgres",
+            pg_admin_pw,
+            "capstone",
+            f"SELECT COUNT(*) FROM erp.credit_requests WHERE idempotency_key = '{idem_key}';",
+        )
+        cnt_str = cnt_proc.stdout.strip()
+        pg_count_ok = cnt_proc.returncode == 0 and cnt_str == "1"
+        details.append(f"Postgres row count for idempotency_key -> rc={cnt_proc.returncode}, count={cnt_str!r}")
+    finally:
+        cleanup_proc = psql_fn(
+            "postgres",
+            pg_admin_pw,
+            "capstone",
+            f"DELETE FROM erp.credit_requests WHERE idempotency_key = '{idem_key}';",
+        )
+        details.append(f"Cleanup synthetic credit_request row -> rc={cleanup_proc.returncode}")
+
+    passed = viewer_denied and first_ok and second_ok and pg_count_ok
+    return CheckResult(name=name, passed=passed, details=details)
+
+
+def check_cp4_research_agent_a2a(
+    env_vals: dict[str, str],
+    research_agent_url: str = RESEARCH_AGENT_URL,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> CheckResult:
+    """CP4 Check 5: A2A research-agent agent card, 401 auth gate, Vietnamese policy synthesis & metrics."""
+    name = "Check 5: A2A research-agent (card, 401, Vietnamese answer with [DOC-...], metrics)"
+    a2a_token = env_vals.get("A2A_TOKEN", "")
+    if not a2a_token:
+        return CheckResult(name=name, passed=False, details=["Missing A2A_TOKEN in .env"])
+
+    base = research_agent_url.rstrip("/")
+    details: list[str] = []
+
+    # 1. Public Agent Card (no token).
+    card_st, card_body = http_request("GET", f"{base}/.well-known/agent-card.json", timeout=15.0, urlopen=urlopen)
+    card_ok = False
+    card_skills: list[str] = []
+    if card_st == 200:
+        try:
+            card_json = json.loads(card_body)
+            skills = card_json.get("skills") or []
+            card_skills = [str(s.get("id") or s.get("name") or "") for s in skills if isinstance(s, dict)]
+            card_ok = bool(card_json.get("name")) and len(card_skills) >= 1
+        except json.JSONDecodeError:
+            card_ok = False
+    details.append(f"GET /.well-known/agent-card.json (no token) -> HTTP {card_st}, skills={card_skills}")
+
+    # 2. Protected POST / without token -> HTTP 401.
+    question = "Trần hạn mức tín dụng theo từng phân khúc khách hàng là bao nhiêu?"
+    rpc_body = {
+        "jsonrpc": "2.0",
+        "id": "cp4-a2a-1",
+        "method": "message/send",
+        "params": {
+            "message": {
+                "role": "user",
+                "parts": [{"kind": "text", "text": question}],
+            }
+        },
+    }
+    unauth_st, _ = http_request("POST", f"{base}/", json_body=rpc_body, timeout=15.0, urlopen=urlopen)
+    unauth_ok = unauth_st == 401
+    details.append(f"POST / without token -> HTTP {unauth_st} (expected 401)")
+
+    # 3. Authenticated POST / with A2A_TOKEN -> completed task with [DOC-...] citation & segment caps.
+    auth_st, auth_body = http_request(
+        "POST",
+        f"{base}/",
+        headers={"Authorization": f"Bearer {a2a_token}"},
+        json_body=rpc_body,
+        timeout=60.0,
+        urlopen=urlopen,
+    )
+    task_state = ""
+    answer_text = ""
+    sources_list: list[str] = []
+    if auth_st == 200:
+        try:
+            auth_json = json.loads(auth_body)
+            res = auth_json.get("result") or {}
+            status_obj = res.get("status") or {}
+            task_state = str(status_obj.get("state") or "")
+            for art in res.get("artifacts") or []:
+                if not isinstance(art, dict):
+                    continue
+                art_name = str(art.get("name") or "")
+                parts = art.get("parts") or []
+                if art_name == "answer":
+                    for p in parts:
+                        if isinstance(p, dict) and isinstance(p.get("text"), str):
+                            answer_text += p["text"]
+                elif art_name == "sources":
+                    for p in parts:
+                        if isinstance(p, dict) and isinstance(p.get("data"), dict):
+                            raw_src = p["data"].get("sources") or []
+                            if isinstance(raw_src, list):
+                                sources_list.extend(str(s) for s in raw_src if s)
+            if not answer_text:
+                msg_parts = (status_obj.get("message") or {}).get("parts") or []
+                for p in msg_parts:
+                    if isinstance(p, dict) and isinstance(p.get("text"), str):
+                        answer_text += p["text"]
+        except json.JSONDecodeError:
+            pass
+
+    has_citation = "[DOC-" in answer_text
+    has_caps = ("400" in answer_text) and ("2" in answer_text) and ("10" in answer_text)
+    task_ok = (
+        auth_st == 200
+        and task_state == "completed"
+        and has_citation
+        and has_caps
+        and len(sources_list) >= 1
+    )
+    details.append(
+        f"POST / with A2A_TOKEN -> HTTP {auth_st}, state={task_state!r}, "
+        f"has_citation={has_citation}, has_caps={has_caps}, sources={sources_list}"
+    )
+    details.append(f"Answer preview: {answer_text[:280]!r}")
+
+    # 4. GET /metrics exposes day28_a2a_tasks_total.
+    met_st, met_body = http_request("GET", f"{base}/metrics", timeout=15.0, urlopen=urlopen)
+    metrics_ok = met_st == 200 and "day28_a2a_tasks_total" in met_body
+    details.append(f"GET /metrics -> HTTP {met_st}, has_day28_a2a_tasks_total={metrics_ok}")
+
+    passed = card_ok and unauth_ok and task_ok and metrics_ok
+    return CheckResult(name=name, passed=passed, details=details)
+
+
+def run_checkpoint_4(
+    evidence_file: Path = DEFAULT_CP4_EVIDENCE_FILE,
+    env_file: Path = DEFAULT_ENV_FILE,
+    llm_env_file: Path = DEFAULT_LLM_ENV_FILE,
+    keys_file: Path = DEFAULT_KEYS_FILE,
+    docs_file: Path = DEFAULT_DOCS_FILE,
+) -> tuple[bool, str]:
+    """Run all 5 Checkpoint 4 checks, redact secrets, write evidence, and verify zero leaks."""
+    env_vals = parse_env_file(env_file)
+    keys_vals = parse_env_file(keys_file)
+    secrets = collect_secrets((env_file, llm_env_file, keys_file))
+
+    ps_proc = subprocess.run(
+        ["docker", "compose", "ps", "-a"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    compose_ps_output = ps_proc.stdout or ps_proc.stderr
+
+    results = [
+        check_cp4_litellm_mcp_tools_list(env_vals, keys_vals),
+        check_cp4_two_layer_rbac(env_vals, keys_vals),
+        check_cp4_qdrant_rbac_knowledge(env_vals, docs_file=docs_file),
+        check_cp4_idempotent_credit_request(env_vals),
+        check_cp4_research_agent_a2a(env_vals),
+    ]
+
+    return _write_redacted_evidence(
+        results=results,
+        compose_ps_output=compose_ps_output,
+        evidence_file=evidence_file,
+        secrets=secrets,
+        checkpoint=4,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Verify live Checkpoint infrastructure and write redacted evidence."
@@ -2088,7 +2986,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--checkpoint",
         type=int,
         default=1,
-        help="Checkpoint number to verify (1, 2, or 3; default: 1).",
+        help="Checkpoint number to verify (1, 2, 3, or 4; default: 1).",
     )
     parser.add_argument(
         "--evidence",
@@ -2096,7 +2994,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Output evidence file path (default: evidence/cp1-core.txt for CP1, "
-            "evidence/cp2-cdc.txt for CP2, evidence/cp3-lakehouse.txt for CP3)."
+            "evidence/cp2-cdc.txt for CP2, evidence/cp3-lakehouse.txt for CP3, "
+            "evidence/cp4-mcp-a2a.txt for CP4)."
         ),
     )
     return parser
@@ -2104,9 +3003,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.checkpoint not in (1, 2, 3):
+    if args.checkpoint not in (1, 2, 3, 4):
         print(
-            f"ERROR: Unsupported checkpoint {args.checkpoint}; supported checkpoints are 1, 2, and 3.",
+            f"ERROR: Unsupported checkpoint {args.checkpoint}; supported checkpoints are 1, 2, 3, and 4.",
             file=sys.stderr,
         )
         return 2
@@ -2115,6 +3014,7 @@ def main(argv: list[str] | None = None) -> int:
         1: DEFAULT_EVIDENCE_FILE,
         2: DEFAULT_CP2_EVIDENCE_FILE,
         3: DEFAULT_CP3_EVIDENCE_FILE,
+        4: DEFAULT_CP4_EVIDENCE_FILE,
     }
     if args.evidence is None:
         evidence_path = default_evidence_by_cp[args.checkpoint]
@@ -2128,8 +3028,10 @@ def main(argv: list[str] | None = None) -> int:
             all_passed, report = run_checkpoint_1(evidence_file=evidence_path)
         elif args.checkpoint == 2:
             all_passed, report = run_checkpoint_2(evidence_file=evidence_path)
-        else:
+        elif args.checkpoint == 3:
             all_passed, report = run_checkpoint_3(evidence_file=evidence_path)
+        else:
+            all_passed, report = run_checkpoint_4(evidence_file=evidence_path)
     except Exception as exc:
         print(f"ERROR: Verification aborted: {exc}", file=sys.stderr)
         return 1

@@ -29,6 +29,10 @@ HEALTHCHECK_SERVICES = frozenset(
         "pipeline",
         "airflow-webserver",
         "airflow-scheduler",
+        "mcp-data",
+        "mcp-knowledge",
+        "mcp-actions",
+        "research-agent",
     }
 )
 

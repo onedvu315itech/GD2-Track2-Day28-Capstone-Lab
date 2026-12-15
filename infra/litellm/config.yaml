@@ -26,3 +26,27 @@ litellm_settings:
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
   database_url: os.environ/DATABASE_URL
+
+mcp_servers:
+  mcp_data:
+    url: http://mcp-data:8000/mcp
+    transport: http
+    auth_type: authorization
+    allow_all_keys: true
+    alias: mcp_data
+    description: "Read-only CRM, ERP, Gold lakehouse, and lineage tools"
+  mcp_knowledge:
+    url: http://mcp-knowledge:8000/mcp
+    transport: http
+    auth_type: authorization
+    allow_all_keys: true
+    alias: mcp_knowledge
+    description: "Policy document semantic search and retrieval"
+  mcp_actions:
+    url: http://mcp-actions:8000/mcp
+    transport: http
+    auth_type: authorization
+    allow_all_keys: true
+    alias: mcp_actions
+    description: "Controlled ERP write actions (credit requests)"
+

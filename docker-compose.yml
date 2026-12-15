@@ -430,3 +430,130 @@ services:
       timeout: 10s
       retries: 20
       start_period: 30s
+
+  mcp-data:
+    image: vin-day28-mcp-data:latest
+    build:
+      context: ./services
+      dockerfile: mcp-data/Dockerfile
+    restart: unless-stopped
+    mem_limit: 384m
+    networks:
+      - core-net
+      - agents-net
+      - obs-net
+    ports:
+      - "127.0.0.1:28112:8000"
+    environment:
+      JWT_SECRET: ${JWT_SECRET}
+      PG_HOST: postgres
+      PG_PORT: "5432"
+      PG_DB: capstone
+      PG_USER: agent_app
+      PG_PASSWORD: ${APP_DB_PASSWORD}
+      PIPELINE_URL: http://pipeline:8000
+      PIPELINE_TOKEN: ${PIPELINE_TOKEN}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pipeline:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 15s
+
+  mcp-knowledge:
+    image: vin-day28-mcp-knowledge:latest
+    build:
+      context: ./services
+      dockerfile: mcp-knowledge/Dockerfile
+    restart: unless-stopped
+    mem_limit: 384m
+    networks:
+      - core-net
+      - agents-net
+      - obs-net
+    ports:
+      - "127.0.0.1:28113:8000"
+    volumes:
+      - ./.work:/work:ro
+    environment:
+      JWT_SECRET: ${JWT_SECRET}
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY}
+      LITELLM_URL: http://litellm:4000
+      LITELLM_KEYS_FILE: /work/litellm-keys.env
+    depends_on:
+      litellm:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 15s
+
+  mcp-actions:
+    image: vin-day28-mcp-actions:latest
+    build:
+      context: ./services
+      dockerfile: mcp-actions/Dockerfile
+    restart: unless-stopped
+    mem_limit: 384m
+    networks:
+      - core-net
+      - agents-net
+      - obs-net
+    ports:
+      - "127.0.0.1:28114:8000"
+    environment:
+      JWT_SECRET: ${JWT_SECRET}
+      PG_HOST: postgres
+      PG_PORT: "5432"
+      PG_DB: capstone
+      PG_USER: agent_app
+      PG_PASSWORD: ${APP_DB_PASSWORD}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 15s
+
+  research-agent:
+    image: vin-day28-research-agent:latest
+    build:
+      context: ./services
+      dockerfile: research-agent/Dockerfile
+    restart: unless-stopped
+    mem_limit: 384m
+    networks:
+      - agents-net
+      - obs-net
+    ports:
+      - "127.0.0.1:28111:8000"
+    volumes:
+      - ./.work:/work:ro
+    environment:
+      JWT_SECRET: ${JWT_SECRET}
+      A2A_TOKEN: ${A2A_TOKEN}
+      MCP_KNOWLEDGE_URL: http://mcp-knowledge:8000
+      LITELLM_URL: http://litellm:4000
+      LITELLM_KEYS_FILE: /work/litellm-keys.env
+    depends_on:
+      mcp-knowledge:
+        condition: service_healthy
+      litellm:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 15s

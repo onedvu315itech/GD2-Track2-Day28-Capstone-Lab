@@ -1,0 +1,41 @@
+"""Shared authentication, RBAC, and Streamable HTTP MCP helpers for vin-day28."""
+
+from .auth import (
+    JWT_ALGORITHM,
+    JWT_ISSUER,
+    TOOL_ROLES,
+    VALID_DOC_CATEGORIES,
+    VALID_ROLES,
+    AuthError,
+    ForbiddenError,
+    UnauthorizedError,
+    allowed_doc_roles,
+    authorize_tool,
+    build_qdrant_doc_filter,
+    build_qdrant_search_filter,
+    extract_bearer_token,
+    issue_token,
+    parse_env_file,
+    resolve_env_from_file,
+    verify_token,
+)
+
+__all__ = [
+    "JWT_ALGORITHM",
+    "JWT_ISSUER",
+    "TOOL_ROLES",
+    "VALID_DOC_CATEGORIES",
+    "VALID_ROLES",
+    "AuthError",
+    "ForbiddenError",
+    "UnauthorizedError",
+    "allowed_doc_roles",
+    "authorize_tool",
+    "build_qdrant_doc_filter",
+    "build_qdrant_search_filter",
+    "extract_bearer_token",
+    "issue_token",
+    "parse_env_file",
+    "resolve_env_from_file",
+    "verify_token",
+]

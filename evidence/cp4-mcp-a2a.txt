@@ -1,0 +1,54 @@
+=== Checkpoint 4 Verification Report ===
+Timestamp (UTC): 2026-12-15T15:34:17Z
+
+--- Docker Compose Status ---
+NAME                            IMAGE                                                                     COMMAND                   SERVICE             CREATED          STATUS                        PORTS
+vin-day28-airflow-init-1        apache/airflow:2.11.1-python3.11                                          "/bin/bash -c 'set -…"    airflow-init        34 minutes ago   Exited (0) 34 minutes ago     
+vin-day28-airflow-scheduler-1   apache/airflow:2.11.1-python3.11                                          "/usr/bin/dumb-init …"    airflow-scheduler   34 minutes ago   Up 34 minutes (healthy)       8080/tcp
+vin-day28-airflow-webserver-1   apache/airflow:2.11.1-python3.11                                          "/usr/bin/dumb-init …"    airflow-webserver   26 minutes ago   Up 26 minutes (healthy)       127.0.0.1:28102->8080/tcp
+vin-day28-connect-1             quay.io/debezium/connect:3.2.0.Final                                      "/docker-entrypoint.…"    connect             2 hours ago      Up 2 hours (healthy)          127.0.0.1:28115->8083/tcp
+vin-day28-kafka-1               apache/kafka:3.9.1                                                        "/__cacert_entrypoin…"    kafka               2 hours ago      Up 2 hours (healthy)          9092/tcp
+vin-day28-litellm-1             ghcr.io/berriai/litellm:v1.111.0                                          "/bin/sh -c 'case \"$…"   litellm             5 hours ago      Up About a minute (healthy)   127.0.0.1:28108->4000/tcp
+vin-day28-mcp-actions-1         vin-day28-mcp-actions:latest                                              "uvicorn app:app --h…"    mcp-actions         5 minutes ago    Up 5 minutes (healthy)        127.0.0.1:28114->8000/tcp
+vin-day28-mcp-data-1            vin-day28-mcp-data:latest                                                 "uvicorn app:app --h…"    mcp-data            5 minutes ago    Up 5 minutes (healthy)        127.0.0.1:28112->8000/tcp
+vin-day28-mcp-knowledge-1       vin-day28-mcp-knowledge:latest                                            "uvicorn app:app --h…"    mcp-knowledge       5 minutes ago    Up 5 minutes (healthy)        127.0.0.1:28113->8000/tcp
+vin-day28-minio-1               vin-day28-minio:2025-10-15                                                "minio server /data …"    minio               5 minutes ago    Up 5 minutes (healthy)        127.0.0.1:28103->9000/tcp, 127.0.0.1:28104->9001/tcp
+vin-day28-minio-init-1          sha256:6a9f947b9d84d163fce03ed47eccbe699175f6d19ccb1cfba420c9d70034eadd   "/bin/sh -c 'set -eu…"    minio-init          34 minutes ago   Exited (0) 34 minutes ago     
+vin-day28-pipeline-1            sha256:d672b6b3b841167674f3ff942287f77138c69bccdb6078f9c3c7d5f514c40184   "uvicorn app.main:ap…"    pipeline            34 minutes ago   Up 34 minutes (healthy)       127.0.0.1:28116->8000/tcp
+vin-day28-postgres-1            pgvector/pgvector:pg16                                                    "docker-entrypoint.s…"    postgres            5 hours ago      Up 2 hours (healthy)          5432/tcp
+vin-day28-qdrant-1              qdrant/qdrant:v1.20.3                                                     "./entrypoint.sh"         qdrant              5 hours ago      Up 2 hours                    127.0.0.1:28107->6333/tcp
+vin-day28-register-cdc-1        quay.io/debezium/connect:3.2.0.Final                                      "/bin/sh /config/reg…"    register-cdc        2 hours ago      Exited (0) 34 minutes ago     
+vin-day28-research-agent-1      vin-day28-research-agent:latest                                           "uvicorn app:app --h…"    research-agent      5 minutes ago    Up 5 minutes (healthy)        127.0.0.1:28111->8000/tcp
+vin-day28-vllm-embedding-1      vllm/vllm-openai-cpu:v0.35.0                                              "vllm serve --model …"    vllm-embedding      2 hours ago      Up 2 hours (healthy)
+
+--- Verification Checks (5/5) ---
+[PASS] 1. Check 1: LiteLLM /mcp tools/list exposes all 8 tools
+  - POST http://127.0.0.1:28108/mcp tools/list -> HTTP 200, total_tools=8
+  - Matched tools (8/8): {'describe_dataset': 'mcp_data-describe_dataset', 'read_crm': 'mcp_data-read_crm', 'read_erp': 'mcp_data-read_erp', 'query_gold': 'mcp_data-query_gold', 'get_lineage': 'mcp_data-get_lineage', 'search_documents': 'mcp_knowledge-search_documents', 'get_document': 'mcp_knowledge-get_document', 'create_credit_request': 'mcp_actions-create_credit_request'}
+[PASS] 2. Check 2: Two-layer RBAC (direct mcp-data & LiteLLM /mcp forwarding)
+  - Direct viewer read_erp -> HTTP 200, denied=True
+  - Direct viewer read_crm(C-1001) -> HTTP 200, ok=True
+  - Direct analyst read_erp(C-1001) -> HTTP 200, ok=True
+  - LiteLLM /mcp mcp_data-read_erp (viewer JWT) -> HTTP 200, denied=True
+  - LiteLLM /mcp mcp_data-read_erp (analyst JWT) -> HTTP 200, ok=True
+[PASS] 3. Check 3: Qdrant RBAC filtering via mcp-knowledge
+  - Selected dynamic analyst doc: id=DOC-CREDIT-06, query='Hướng dẫn chấm điểm rủi ro tín dụng nội bộ dành cho chuyên viên phân tích'
+  - viewer search_documents -> HTTP 200, hits=5, leaked_privileged=[]
+  - analyst search_documents -> HTTP 200, hits=['DOC-CREDIT-06', 'DOC-ORDER-05', 'DOC-CREDIT-07', 'DOC-AGENT-02', 'DOC-PRIVACY-01'], saw_analyst_doc=True, leaked_admin=[]
+  - viewer get_document(DOC-CREDIT-06) -> HTTP 200, denied=True
+  - analyst get_document(DOC-CREDIT-06) -> HTTP 200, ok=True
+[PASS] 4. Check 4: Idempotent create_credit_request via mcp-actions
+  - idempotency_key=cp4-verify-1797348852-13ccda5e
+  - viewer create_credit_request -> HTTP 200, denied=True
+  - analyst call #1 -> HTTP 200, request_id='R-26809046', created=True, idempotent_replay=False
+  - analyst call #2 -> HTTP 200, request_id='R-26809046', created=False, idempotent_replay=True
+  - Postgres row count for idempotency_key -> rc=0, count='1'
+  - Cleanup synthetic credit_request row -> rc=0
+[PASS] 5. Check 5: A2A research-agent (card, 401, Vietnamese answer with [DOC-...], metrics)
+  - GET /.well-known/agent-card.json (no token) -> HTTP 200, skills=['policy-research']
+  - POST / without token -> HTTP 401 (expected 401)
+  - POST / with A2A_TOKEN -> HTTP 200, state='completed', has_citation=True, has_caps=True, sources=['DOC-CREDIT-01', 'DOC-CREDIT-07', 'DOC-CREDIT-02', 'DOC-CREDIT-06']
+  - Answer preview: 'Trần hạn mức tín dụng: SME tối đa 400 triệu đồng; Doanh nghiệp vừa (mid) tối đa 2 tỷ đồng; Doanh nghiệp lớn (enterprise) tối đa 10 tỷ đồng [DOC-CREDIT-01].'
+  - GET /metrics -> HTTP 200, has_day28_a2a_tasks_total=True
+
+Summary: 5/5 checks passed.
