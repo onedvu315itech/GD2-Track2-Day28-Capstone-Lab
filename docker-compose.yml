@@ -13,6 +13,7 @@ volumes:
   pgdata: {}
   minio_data: {}
   qdrant_data: {}
+  kafka_data: {}
 
 services:
   postgres:
@@ -141,6 +142,7 @@ services:
       - ./models:/models:ro
     environment:
       VLLM_CPU_KVCACHE_SPACE: "1"
+      VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
       HF_HUB_OFFLINE: "1"
       TRANSFORMERS_OFFLINE: "1"
     command:
@@ -197,3 +199,86 @@ services:
       timeout: 5s
       retries: 18
       start_period: 30s
+
+  kafka:
+    image: apache/kafka:3.9.1
+    restart: unless-stopped
+    mem_limit: 1200m
+    networks:
+      - core-net
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # Valid 22-char base64url UUID (uuid5 of 'vin-day28-kraft-cluster-01') required by Kafka KRaft StorageTool
+      CLUSTER_ID: XEDdDR63XkOAN6bgIrwTkA
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 20s
+
+  connect:
+    image: quay.io/debezium/connect:3.2.0.Final
+    restart: unless-stopped
+    mem_limit: 1300m
+    networks:
+      - core-net
+    ports:
+      - "127.0.0.1:28115:8083"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: vin-day28-connect
+      CONFIG_STORAGE_TOPIC: vin_connect_configs
+      OFFSET_STORAGE_TOPIC: vin_connect_offsets
+      STATUS_STORAGE_TOPIC: vin_connect_statuses
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      HEAP_OPTS: "-Xmx512m -Xms256m"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8083/connectors"]
+      interval: 10s
+      timeout: 5s
+      retries: 24
+      start_period: 30s
+
+  register-cdc:
+    image: quay.io/debezium/connect:3.2.0.Final
+    restart: "no"
+    mem_limit: 256m
+    networks:
+      - core-net
+    depends_on:
+      connect:
+        condition: service_healthy
+    environment:
+      CDC_PASSWORD: ${CDC_PASSWORD}
+      CONNECT_URL: http://connect:8083
+    volumes:
+      - ./infra/debezium/connector.json:/config/connector.json:ro
+      - ./infra/debezium/register-cdc.sh:/config/register-cdc.sh:ro
+    entrypoint: ["/bin/sh", "/config/register-cdc.sh"]

@@ -1,0 +1,39 @@
+=== Checkpoint 2 Verification Report ===
+Timestamp (UTC): 2026-12-15T13:38:56Z
+
+--- Docker Compose Status ---
+NAME                         IMAGE                                  COMMAND                   SERVICE          CREATED         STATUS                     PORTS
+vin-day28-connect-1          quay.io/debezium/connect:3.2.0.Final   "/docker-entrypoint.…"    connect          7 minutes ago   Up 7 minutes (healthy)     127.0.0.1:28115->8083/tcp
+vin-day28-kafka-1            apache/kafka:3.9.1                     "/__cacert_entrypoin…"    kafka            7 minutes ago   Up 7 minutes (healthy)     9092/tcp
+vin-day28-litellm-1          ghcr.io/berriai/litellm:v1.111.0       "/bin/sh -c 'case \"$…"   litellm          3 hours ago     Up 21 minutes (healthy)    127.0.0.1:28108->4000/tcp
+vin-day28-minio-1            vin-day28-minio:2025-10-15             "minio server /data …"    minio            3 hours ago     Up 21 minutes (healthy)    127.0.0.1:28103->9000/tcp, 127.0.0.1:28104->9001/tcp
+vin-day28-minio-init-1       vin-day28-minio:2025-10-15             "/bin/sh -c 'set -eu…"    minio-init       3 hours ago     Exited (0) 4 minutes ago   
+vin-day28-postgres-1         pgvector/pgvector:pg16                 "docker-entrypoint.s…"    postgres         3 hours ago     Up 21 minutes (healthy)    5432/tcp
+vin-day28-qdrant-1           qdrant/qdrant:v1.20.3                  "./entrypoint.sh"         qdrant           3 hours ago     Up 21 minutes              127.0.0.1:28107->6333/tcp
+vin-day28-register-cdc-1     quay.io/debezium/connect:3.2.0.Final   "/bin/sh /config/reg…"    register-cdc     7 minutes ago   Exited (0) 4 minutes ago   
+vin-day28-vllm-embedding-1   vllm/vllm-openai-cpu:v0.35.0           "vllm serve --model …"    vllm-embedding   4 minutes ago   Up 4 minutes (healthy)
+
+--- Verification Checks (5/5) ---
+[PASS] 1. Check 1: Deterministic seed data generation (--seed 42)
+  - accounts.csv: bytes=23621/23621 sha256=9c8fe3642185593fce5fc95edb6743516511da4b284caa339ce2e3dcf5a1bc53 match=True
+  - orders.csv: bytes=104656/104656 sha256=fa81ddaec7e777b7801dbab802ff10195bea1fb3971d4691fcaf636d96ddb436 match=True
+  - credit_requests.csv: bytes=62854/62854 sha256=56d863914ff003a49e7a5fb82f84e6f5d69f3b0b9d58c6422195450b8f722dd6 match=True
+  - documents.json: bytes=35584/35584 sha256=5037d8eb8882be28e0e3e5b45022967324a55bdb9da2d437dbd1601bebc62ebb match=True
+[PASS] 2. Check 2: Postgres seeded row counts & documents.json
+  - Postgres counts: crm.accounts=200 (>=200), erp.orders=2000 (>=2000), erp.credit_requests=300 (>=300)
+  - documents.json: count=42 (>=40), has_DOC-VENDOR-07=True, has_min_role_analyst=True, roles=['admin', 'analyst', 'viewer']
+[PASS] 3. Check 3: Debezium connector (vin-day28-pg-cdc) RUNNING
+  - GET /connectors/vin-day28-pg-cdc/status -> HTTP 200
+  - connector.state=RUNNING, tasks=[(0, 'RUNNING')]
+[PASS] 4. Check 4: Kafka vin.* topics & initial snapshot offsets
+  - Listed vin.* topics: ['vin.crm.accounts', 'vin.erp.credit_requests', 'vin.erp.orders']
+  - vin.crm.accounts: partitions={0: 202}, total_messages=202 (>=200)
+  - vin.erp.orders: partitions={0: 2000}, total_messages=2000 (>=2000)
+  - vin.erp.credit_requests: partitions={0: 300}, total_messages=300 (>=300)
+[PASS] 5. Check 5: Live CDC update stream (C-1001)
+  - Original C-1001.credit_vnd=100000000, target=101000000
+  - Captured pre-update offsets on vin.crm.accounts: {0: 202}
+  - Received CDC event in 7.03s (partition=0, offset=202): op='u', id=C-1001, before.credit_vnd=100000000, after.credit_vnd=101000000
+  - Restored C-1001.credit_vnd=100000000 (expected 100000000, ok=True)
+
+Summary: 5/5 checks passed.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Checkpoint 1 Core Infrastructure and write redacted evidence to evidence/cp1-core.txt."""
+"""Verify Checkpoint 1 & 2 Infrastructure and write redacted evidence files."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -23,10 +25,14 @@ DEFAULT_ENV_FILE = REPO_ROOT / ".env"
 DEFAULT_LLM_ENV_FILE = REPO_ROOT / ".llm.env"
 DEFAULT_KEYS_FILE = REPO_ROOT / ".work" / "litellm-keys.env"
 DEFAULT_EVIDENCE_FILE = REPO_ROOT / "evidence" / "cp1-core.txt"
+DEFAULT_CP2_EVIDENCE_FILE = REPO_ROOT / "evidence" / "cp2-cdc.txt"
+DEFAULT_DOCS_FILE = REPO_ROOT / "data" / "documents.json"
 
 MINIO_URL = "http://127.0.0.1:28103"
 QDRANT_URL = "http://127.0.0.1:28107"
 LITELLM_URL = "http://127.0.0.1:28108"
+CONNECT_URL = "http://127.0.0.1:28115"
+CONNECTOR_NAME = "vin-day28-pg-cdc"
 
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
@@ -552,16 +558,464 @@ def check_litellm_metrics(litellm_url: str = LITELLM_URL) -> CheckResult:
     )
 
 
-def format_report(results: list[CheckResult], compose_ps_output: str, timestamp: str) -> str:
+def sha256_file(path: Path) -> str:
+    """Compute hex SHA-256 checksum of a file."""
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def parse_kafka_offsets(raw_output: str) -> dict[int, int]:
+    """Parse `kafka-get-offsets.sh` output lines of form `topic:partition:offset`."""
+    offsets: dict[int, int] = {}
+    for raw_line in raw_output.splitlines():
+        line = raw_line.strip()
+        if not line or line.count(":") < 2:
+            continue
+        parts = line.rsplit(":", 2)
+        if len(parts) != 3:
+            continue
+        _, part_str, off_str = parts
+        if part_str.isdigit() and off_str.isdigit():
+            offsets[int(part_str)] = int(off_str)
+    return offsets
+
+
+def parse_debezium_event(raw_line: str) -> dict[str, Any] | None:
+    """Parse a JSON Debezium message line, unwrapping `payload` envelope if present."""
+    text = raw_line.strip()
+    if not text or not text.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    if "op" not in parsed and isinstance(parsed.get("payload"), dict):
+        return parsed["payload"]
+    return parsed
+
+
+def check_cp2_deterministic_generation(
+    generate_script: Path = REPO_ROOT / "scripts" / "generate-data.py",
+    seed: int = 42,
+) -> CheckResult:
+    """CP2 Check 1: Run generate-data.py --seed 42 twice and verify identical SHA-256 checksums."""
+    name = "Check 1: Deterministic seed data generation (--seed 42)"
+    if not generate_script.is_file():
+        return CheckResult(name=name, passed=False, details=[f"Missing script: {generate_script}"])
+
+    required_files = ("accounts.csv", "orders.csv", "credit_requests.csv", "documents.json")
+    details: list[str] = []
+    ok = True
+
+    with tempfile.TemporaryDirectory(prefix="cp2-det-a-") as dir_a_str, tempfile.TemporaryDirectory(
+        prefix="cp2-det-b-"
+    ) as dir_b_str:
+        dir_a = Path(dir_a_str)
+        dir_b = Path(dir_b_str)
+
+        for label, out_dir in (("run1", dir_a), ("run2", dir_b)):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(generate_script),
+                    "--seed",
+                    str(seed),
+                    "--output-dir",
+                    str(out_dir),
+                    "--docs-file",
+                    str(out_dir / "documents.json"),
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if proc.returncode != 0:
+                ok = False
+                details.append(
+                    f"{label} failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:300]}"
+                )
+
+        if ok:
+            for fname in required_files:
+                file_a = dir_a / fname
+                file_b = dir_b / fname
+                if not file_a.is_file() or not file_b.is_file():
+                    ok = False
+                    details.append(f"{fname}: missing in run1={file_a.is_file()} run2={file_b.is_file()}")
+                    continue
+                size_a = file_a.stat().st_size
+                size_b = file_b.stat().st_size
+                sha_a = sha256_file(file_a)
+                sha_b = sha256_file(file_b)
+                matched = size_a > 0 and sha_a == sha_b
+                if not matched:
+                    ok = False
+                details.append(
+                    f"{fname}: bytes={size_a}/{size_b} sha256={sha_a} match={matched}"
+                )
+
+    return CheckResult(name=name, passed=ok, details=details)
+
+
+def check_cp2_postgres_and_docs(
+    env_vals: dict[str, str],
+    docs_file: Path = DEFAULT_DOCS_FILE,
+) -> CheckResult:
+    """CP2 Check 2: Verify Postgres seeded row counts and data/documents.json invariants."""
+    name = "Check 2: Postgres seeded row counts & documents.json"
+    details: list[str] = []
+    ok = True
+
+    pg_admin_pw = env_vals.get("PG_ADMIN_PASSWORD", "")
+    if not pg_admin_pw:
+        return CheckResult(name=name, passed=False, details=["Missing PG_ADMIN_PASSWORD in .env"])
+
+    counts_proc = _psql_exec(
+        "postgres",
+        pg_admin_pw,
+        "capstone",
+        "SELECT (SELECT COUNT(*) FROM crm.accounts), "
+        "(SELECT COUNT(*) FROM erp.orders), "
+        "(SELECT COUNT(*) FROM erp.credit_requests);",
+    )
+    if counts_proc.returncode != 0:
+        ok = False
+        details.append(f"Postgres count query failed: {counts_proc.stderr.strip()[:250]}")
+    else:
+        parts = [p.strip() for p in counts_proc.stdout.strip().split("|")]
+        if len(parts) != 3 or not all(p.isdigit() for p in parts):
+            ok = False
+            details.append(f"Unexpected count query output: {counts_proc.stdout.strip()!r}")
+        else:
+            accounts_cnt, orders_cnt, cr_cnt = (int(p) for p in parts)
+            pg_ok = accounts_cnt >= 200 and orders_cnt >= 2000 and cr_cnt >= 300
+            if not pg_ok:
+                ok = False
+            details.append(
+                f"Postgres counts: crm.accounts={accounts_cnt} (>=200), "
+                f"erp.orders={orders_cnt} (>=2000), erp.credit_requests={cr_cnt} (>=300)"
+            )
+
+    if not docs_file.is_file():
+        ok = False
+        details.append(f"Missing documents file: {docs_file}")
+    else:
+        try:
+            parsed_docs = json.loads(docs_file.read_text(encoding="utf-8"))
+            if isinstance(parsed_docs, list):
+                docs = parsed_docs
+            elif isinstance(parsed_docs, dict) and isinstance(parsed_docs.get("documents"), list):
+                docs = parsed_docs["documents"]
+            else:
+                docs = []
+                ok = False
+                details.append("documents.json has unexpected JSON structure")
+
+            doc_ids = {str(d.get("id", "")) for d in docs if isinstance(d, dict)}
+            min_roles = {str(d.get("min_role", "")) for d in docs if isinstance(d, dict)}
+            has_vendor_07 = "DOC-VENDOR-07" in doc_ids
+            has_analyst = "analyst" in min_roles
+            docs_ok = len(docs) >= 40 and has_vendor_07 and has_analyst
+            if not docs_ok:
+                ok = False
+            details.append(
+                f"documents.json: count={len(docs)} (>=40), "
+                f"has_DOC-VENDOR-07={has_vendor_07}, has_min_role_analyst={has_analyst}, "
+                f"roles={sorted(min_roles)}"
+            )
+        except Exception as exc:
+            ok = False
+            details.append(f"Failed to parse {docs_file}: {exc}")
+
+    return CheckResult(name=name, passed=ok, details=details)
+
+
+def check_cp2_debezium_status(
+    connect_url: str = CONNECT_URL,
+    connector_name: str = CONNECTOR_NAME,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> CheckResult:
+    """CP2 Check 3: Verify Debezium connector and task 0 are RUNNING."""
+    name = f"Check 3: Debezium connector ({connector_name}) RUNNING"
+    url = f"{connect_url.rstrip('/')}/connectors/{connector_name}/status"
+    try:
+        status_code, body = http_request("GET", url, timeout=15.0, urlopen=urlopen)
+    except Exception as exc:
+        return CheckResult(name=name, passed=False, details=[f"GET {url} failed: {exc}"])
+
+    if status_code != 200:
+        return CheckResult(
+            name=name,
+            passed=False,
+            details=[f"GET {url} returned HTTP {status_code}: {body[:250]}"],
+        )
+
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError as exc:
+        return CheckResult(name=name, passed=False, details=[f"Invalid JSON from {url}: {exc}"])
+
+    connector_state = str((data.get("connector") or {}).get("state") or "")
+    tasks = data.get("tasks") or []
+    task_states = [
+        (t.get("id"), str(t.get("state") or ""))
+        for t in tasks
+        if isinstance(t, dict)
+    ]
+    running_tasks = [t for t in task_states if t[1] == "RUNNING"]
+    passed = (
+        connector_state == "RUNNING"
+        and len(running_tasks) >= 1
+        and len(running_tasks) == len(task_states)
+    )
+    return CheckResult(
+        name=name,
+        passed=passed,
+        details=[
+            f"GET /connectors/{connector_name}/status -> HTTP {status_code}",
+            f"connector.state={connector_state}, tasks={task_states}",
+        ],
+    )
+
+
+def check_cp2_kafka_topics_and_offsets() -> CheckResult:
+    """CP2 Check 4: Verify Kafka vin.* topics exist with full snapshot message counts."""
+    name = "Check 4: Kafka vin.* topics & initial snapshot offsets"
+    details: list[str] = []
+    ok = True
+
+    topics_proc = _run_compose_exec(
+        ["kafka", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--list"]
+    )
+    if topics_proc.returncode != 0:
+        return CheckResult(
+            name=name,
+            passed=False,
+            details=[f"kafka-topics.sh --list failed: {(topics_proc.stderr or topics_proc.stdout).strip()[:250]}"],
+        )
+
+    all_topics = {line.strip() for line in topics_proc.stdout.splitlines() if line.strip()}
+    expected_topics = (
+        ("vin.crm.accounts", 200),
+        ("vin.erp.orders", 2000),
+        ("vin.erp.credit_requests", 300),
+    )
+    vin_topics = sorted(t for t in all_topics if t.startswith("vin."))
+    details.append(f"Listed vin.* topics: {vin_topics}")
+
+    for topic, min_count in expected_topics:
+        if topic not in all_topics:
+            ok = False
+            details.append(f"{topic}: MISSING from Kafka topic list")
+            continue
+        off_proc = _run_compose_exec(
+            [
+                "kafka",
+                "/opt/kafka/bin/kafka-get-offsets.sh",
+                "--bootstrap-server",
+                "localhost:9092",
+                "--topic",
+                topic,
+                "--time",
+                "-1",
+            ]
+        )
+        if off_proc.returncode != 0:
+            ok = False
+            details.append(
+                f"{topic}: kafka-get-offsets.sh failed: {(off_proc.stderr or off_proc.stdout).strip()[:200]}"
+            )
+            continue
+        part_offsets = parse_kafka_offsets(off_proc.stdout)
+        total_msgs = sum(part_offsets.values())
+        topic_ok = bool(part_offsets) and total_msgs >= min_count
+        if not topic_ok:
+            ok = False
+        details.append(f"{topic}: partitions={part_offsets}, total_messages={total_msgs} (>={min_count})")
+
+    return CheckResult(name=name, passed=ok, details=details)
+
+
+def check_cp2_live_cdc_update(
+    env_vals: dict[str, str],
+    account_id: str = "C-1001",
+    delta_vnd: int = 1_000_000,
+) -> CheckResult:
+    """CP2 Check 5: Update crm.accounts C-1001, verify op='u' CDC event in Kafka, and restore."""
+    name = f"Check 5: Live CDC update stream ({account_id})"
+    details: list[str] = []
+
+    pg_admin_pw = env_vals.get("PG_ADMIN_PASSWORD", "")
+    if not pg_admin_pw:
+        return CheckResult(name=name, passed=False, details=["Missing PG_ADMIN_PASSWORD in .env"])
+
+    read_proc = _psql_exec(
+        "postgres",
+        pg_admin_pw,
+        "capstone",
+        f"SELECT credit_vnd FROM crm.accounts WHERE id = '{account_id}';",
+    )
+    if read_proc.returncode != 0 or not read_proc.stdout.strip().isdigit():
+        return CheckResult(
+            name=name,
+            passed=False,
+            details=[
+                f"Failed to read original credit_vnd for {account_id}: "
+                f"stdout={read_proc.stdout.strip()!r} stderr={read_proc.stderr.strip()[:200]!r}"
+            ],
+        )
+
+    orig_credit = int(read_proc.stdout.strip())
+    expected_credit = orig_credit + delta_vnd
+    details.append(f"Original {account_id}.credit_vnd={orig_credit}, target={expected_credit}")
+
+    off_proc = _run_compose_exec(
+        [
+            "kafka",
+            "/opt/kafka/bin/kafka-get-offsets.sh",
+            "--bootstrap-server",
+            "localhost:9092",
+            "--topic",
+            "vin.crm.accounts",
+            "--time",
+            "-1",
+        ]
+    )
+    if off_proc.returncode != 0:
+        return CheckResult(
+            name=name,
+            passed=False,
+            details=[f"Failed to read vin.crm.accounts offsets: {off_proc.stderr.strip()[:200]}"],
+        )
+    start_offsets = parse_kafka_offsets(off_proc.stdout)
+    if not start_offsets:
+        return CheckResult(
+            name=name,
+            passed=False,
+            details=[f"No partition offsets found for vin.crm.accounts: {off_proc.stdout.strip()!r}"],
+        )
+    details.append(f"Captured pre-update offsets on vin.crm.accounts: {start_offsets}")
+
+    matched_event = False
+    restore_ok = False
+    update_executed = False
+    t0 = time.monotonic()
+
+    try:
+        upd_proc = _psql_exec(
+            "postgres",
+            pg_admin_pw,
+            "capstone",
+            f"UPDATE crm.accounts SET credit_vnd = credit_vnd + {delta_vnd} WHERE id = '{account_id}';",
+        )
+        if upd_proc.returncode != 0:
+            details.append(f"UPDATE failed: {upd_proc.stderr.strip()[:200]}")
+            return CheckResult(name=name, passed=False, details=details)
+        update_executed = True
+
+        # Poll from pre-update offset(s) until matching op=='u' event for account_id arrives.
+        deadline = time.monotonic() + 25.0
+        next_offsets = dict(start_offsets)
+        while time.monotonic() < deadline and not matched_event:
+            for part, cur_offset in sorted(next_offsets.items()):
+                remaining_ms = max(2000, int((deadline - time.monotonic()) * 1000))
+                timeout_ms = min(10000, remaining_ms)
+                cons_proc = _run_compose_exec(
+                    [
+                        "kafka",
+                        "/opt/kafka/bin/kafka-console-consumer.sh",
+                        "--bootstrap-server",
+                        "localhost:9092",
+                        "--topic",
+                        "vin.crm.accounts",
+                        "--partition",
+                        str(part),
+                        "--offset",
+                        str(cur_offset),
+                        "--max-messages",
+                        "1",
+                        "--timeout-ms",
+                        str(timeout_ms),
+                    ]
+                )
+                for line in cons_proc.stdout.splitlines():
+                    event = parse_debezium_event(line)
+                    if event is None:
+                        continue
+                    next_offsets[part] = cur_offset + 1
+                    op = event.get("op")
+                    after = event.get("after") or {}
+                    after_id = str(after.get("id") or "")
+                    raw_credit = after.get("credit_vnd")
+                    try:
+                        after_credit = int(raw_credit) if raw_credit is not None else None
+                    except (TypeError, ValueError):
+                        after_credit = None
+                    if op == "u" and after_id == account_id and after_credit == expected_credit:
+                        elapsed = time.monotonic() - t0
+                        matched_event = True
+                        before = event.get("before") or {}
+                        details.append(
+                            f"Received CDC event in {elapsed:.2f}s (partition={part}, offset={cur_offset}): "
+                            f"op={op!r}, id={after_id}, before.credit_vnd={before.get('credit_vnd')}, "
+                            f"after.credit_vnd={after_credit}"
+                        )
+                        break
+                if matched_event:
+                    break
+            if not matched_event:
+                time.sleep(0.5)
+
+        if not matched_event:
+            details.append(
+                f"Did not observe op='u' event for {account_id} with credit_vnd={expected_credit} before timeout"
+            )
+    finally:
+        if update_executed:
+            rest_proc = _psql_exec(
+                "postgres",
+                pg_admin_pw,
+                "capstone",
+                f"UPDATE crm.accounts SET credit_vnd = {orig_credit} WHERE id = '{account_id}';",
+            )
+            verify_proc = _psql_exec(
+                "postgres",
+                pg_admin_pw,
+                "capstone",
+                f"SELECT credit_vnd FROM crm.accounts WHERE id = '{account_id}';",
+            )
+            restored_val = verify_proc.stdout.strip()
+            restore_ok = rest_proc.returncode == 0 and verify_proc.returncode == 0 and restored_val == str(orig_credit)
+            details.append(
+                f"Restored {account_id}.credit_vnd={restored_val} (expected {orig_credit}, ok={restore_ok})"
+            )
+
+    return CheckResult(name=name, passed=matched_event and restore_ok, details=details)
+
+
+def format_report(
+    results: list[CheckResult],
+    compose_ps_output: str,
+    timestamp: str,
+    checkpoint: int = 1,
+) -> str:
     """Format verification results into a human-readable report."""
     lines: list[str] = [
-        "=== Checkpoint 1 Verification Report ===",
+        f"=== Checkpoint {checkpoint} Verification Report ===",
         f"Timestamp (UTC): {timestamp}",
         "",
         "--- Docker Compose Status ---",
         compose_ps_output.strip() or "(unavailable)",
         "",
-        "--- Verification Checks (7/7) ---",
+        f"--- Verification Checks ({len(results)}/{len(results)}) ---",
     ]
     for idx, res in enumerate(results, start=1):
         status = "PASS" if res.passed else "FAIL"
@@ -571,6 +1025,28 @@ def format_report(results: list[CheckResult], compose_ps_output: str, timestamp:
     passed_count = sum(1 for r in results if r.passed)
     lines.extend(["", f"Summary: {passed_count}/{len(results)} checks passed."])
     return "\n".join(lines) + "\n"
+
+
+def _write_redacted_evidence(
+    results: list[CheckResult],
+    compose_ps_output: str,
+    evidence_file: Path,
+    secrets: list[str],
+    checkpoint: int,
+) -> tuple[bool, str]:
+    timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    raw_report = format_report(results, compose_ps_output, timestamp, checkpoint=checkpoint)
+    redacted_report = redact_text(raw_report, secrets)
+    assert_no_secrets_remain(redacted_report, secrets)
+
+    evidence_file.parent.mkdir(parents=True, exist_ok=True)
+    evidence_file.write_text(redacted_report, encoding="utf-8", newline="\n")
+
+    written = evidence_file.read_text(encoding="utf-8")
+    assert_no_secrets_remain(written, secrets)
+
+    all_passed = all(r.passed for r in results)
+    return all_passed, redacted_report
 
 
 def run_checkpoint_1(
@@ -605,19 +1081,52 @@ def run_checkpoint_1(
         check_litellm_metrics(),
     ]
 
-    timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    raw_report = format_report(results, compose_ps_output, timestamp)
-    redacted_report = redact_text(raw_report, secrets)
-    assert_no_secrets_remain(redacted_report, secrets)
+    return _write_redacted_evidence(
+        results=results,
+        compose_ps_output=compose_ps_output,
+        evidence_file=evidence_file,
+        secrets=secrets,
+        checkpoint=1,
+    )
 
-    evidence_file.parent.mkdir(parents=True, exist_ok=True)
-    evidence_file.write_text(redacted_report, encoding="utf-8", newline="\n")
 
-    written = evidence_file.read_text(encoding="utf-8")
-    assert_no_secrets_remain(written, secrets)
+def run_checkpoint_2(
+    evidence_file: Path = DEFAULT_CP2_EVIDENCE_FILE,
+    env_file: Path = DEFAULT_ENV_FILE,
+    llm_env_file: Path = DEFAULT_LLM_ENV_FILE,
+    keys_file: Path = DEFAULT_KEYS_FILE,
+    docs_file: Path = DEFAULT_DOCS_FILE,
+) -> tuple[bool, str]:
+    """Run all 5 Checkpoint 2 checks, redact secrets, write evidence, and verify zero leaks."""
+    env_vals = parse_env_file(env_file)
+    secrets = collect_secrets((env_file, llm_env_file, keys_file))
 
-    all_passed = all(r.passed for r in results)
-    return all_passed, redacted_report
+    ps_proc = subprocess.run(
+        ["docker", "compose", "ps", "-a"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    compose_ps_output = ps_proc.stdout or ps_proc.stderr
+
+    results = [
+        check_cp2_deterministic_generation(),
+        check_cp2_postgres_and_docs(env_vals, docs_file=docs_file),
+        check_cp2_debezium_status(),
+        check_cp2_kafka_topics_and_offsets(),
+        check_cp2_live_cdc_update(env_vals),
+    ]
+
+    return _write_redacted_evidence(
+        results=results,
+        compose_ps_output=compose_ps_output,
+        evidence_file=evidence_file,
+        secrets=secrets,
+        checkpoint=2,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -628,29 +1137,38 @@ def build_parser() -> argparse.ArgumentParser:
         "--checkpoint",
         type=int,
         default=1,
-        help="Checkpoint number to verify (default: 1).",
+        help="Checkpoint number to verify (1 or 2; default: 1).",
     )
     parser.add_argument(
         "--evidence",
         type=Path,
-        default=DEFAULT_EVIDENCE_FILE,
-        help=f"Output evidence file path (default: {DEFAULT_EVIDENCE_FILE}).",
+        default=None,
+        help="Output evidence file path (default: evidence/cp1-core.txt for CP1, evidence/cp2-cdc.txt for CP2).",
     )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.checkpoint != 1:
-        print(f"ERROR: Unsupported checkpoint {args.checkpoint}; only --checkpoint 1 is implemented.", file=sys.stderr)
+    if args.checkpoint not in (1, 2):
+        print(
+            f"ERROR: Unsupported checkpoint {args.checkpoint}; supported checkpoints are 1 and 2.",
+            file=sys.stderr,
+        )
         return 2
 
-    evidence_path = args.evidence
-    if not evidence_path.is_absolute():
-        evidence_path = (REPO_ROOT / evidence_path).resolve()
+    if args.evidence is None:
+        evidence_path = DEFAULT_EVIDENCE_FILE if args.checkpoint == 1 else DEFAULT_CP2_EVIDENCE_FILE
+    else:
+        evidence_path = args.evidence
+        if not evidence_path.is_absolute():
+            evidence_path = (REPO_ROOT / evidence_path).resolve()
 
     try:
-        all_passed, report = run_checkpoint_1(evidence_file=evidence_path)
+        if args.checkpoint == 1:
+            all_passed, report = run_checkpoint_1(evidence_file=evidence_path)
+        else:
+            all_passed, report = run_checkpoint_2(evidence_file=evidence_path)
     except Exception as exc:
         print(f"ERROR: Verification aborted: {exc}", file=sys.stderr)
         return 1

@@ -18,7 +18,7 @@ DEFAULT_TIMEOUT = 240.0
 DEFAULT_INTERVAL = 3.0
 DEFAULT_QDRANT_URL = "http://127.0.0.1:28107/readyz"
 ONE_SHOT_SERVICES = frozenset({"minio-init", "register-cdc"})
-HEALTHCHECK_SERVICES = frozenset({"postgres", "minio", "vllm-embedding", "litellm"})
+HEALTHCHECK_SERVICES = frozenset({"postgres", "minio", "vllm-embedding", "litellm", "kafka", "connect"})
 
 
 def parse_compose_ps(raw_output: str) -> list[dict[str, object]]:

@@ -1,0 +1,24 @@
+{
+  "name": "vin-day28-pg-cdc",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "database.hostname": "postgres",
+    "database.port": "5432",
+    "database.user": "cdc",
+    "database.password": "${CDC_PASSWORD}",
+    "database.dbname": "capstone",
+    "plugin.name": "pgoutput",
+    "publication.name": "day28_publication",
+    "publication.autocreate.mode": "disabled",
+    "slot.name": "day28_slot",
+    "topic.prefix": "vin",
+    "table.include.list": "crm.accounts,erp.orders,erp.credit_requests",
+    "snapshot.mode": "initial",
+    "tombstones.on.delete": "true",
+    "decimal.handling.mode": "string",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "key.converter.schemas.enable": "false",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "false"
+  }
+}

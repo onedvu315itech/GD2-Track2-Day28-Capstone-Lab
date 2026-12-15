@@ -181,7 +181,10 @@ class TestCheckpoint1Infra(unittest.TestCase):
             self.assertFalse(networks[pub_net].get("internal", False))
 
         volumes = cfg.get("volumes", {})
-        self.assertEqual(set(volumes.keys()), {"pgdata", "minio_data", "qdrant_data"})
+        self.assertTrue(
+            {"pgdata", "minio_data", "qdrant_data"}.issubset(set(volumes.keys())),
+            f"Missing CP1 volumes in compose config: {volumes.keys()}",
+        )
 
         services = cfg.get("services", {})
         expected_services = {
@@ -192,7 +195,10 @@ class TestCheckpoint1Infra(unittest.TestCase):
             "vllm-embedding",
             "litellm",
         }
-        self.assertEqual(set(services.keys()), expected_services)
+        self.assertTrue(
+            expected_services.issubset(set(services.keys())),
+            f"Missing CP1 services in compose config: {services.keys()}",
+        )
 
         for svc_name, svc in services.items():
             self.assertNotIn("profiles", svc, f"{svc_name} should not define profiles in CP1")
