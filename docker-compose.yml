@@ -1,0 +1,199 @@
+name: vin-day28
+
+networks:
+  core-net: {}
+  agents-net: {}
+  obs-net: {}
+  sandbox-net:
+    internal: true
+  models:
+    internal: true
+
+volumes:
+  pgdata: {}
+  minio_data: {}
+  qdrant_data: {}
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    mem_limit: 1g
+    networks:
+      - core-net
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${PG_ADMIN_PASSWORD}
+      POSTGRES_DB: postgres
+      CDC_PASSWORD: ${CDC_PASSWORD}
+      INGEST_DB_PASSWORD: ${INGEST_DB_PASSWORD}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD}
+      AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD}
+      LITELLM_DB_PASSWORD: ${LITELLM_DB_PASSWORD}
+      LANGFUSE_DB_PASSWORD: ${LANGFUSE_DB_PASSWORD}
+      AGENT_DB_PASSWORD: ${AGENT_DB_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/01-init.sh:/docker-entrypoint-initdb.d/01-init.sh:ro
+      - ./infra/postgres/init.sql:/etc/postgres-init/init.sql:ro
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d capstone"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  minio:
+    image: vin-day28-minio:2025-10-15
+    build:
+      context: ./infra/minio
+    restart: unless-stopped
+    mem_limit: 800m
+    networks:
+      - core-net
+    ports:
+      - "127.0.0.1:28103:9000"
+      - "127.0.0.1:28104:9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    command:
+      - server
+      - /data
+      - --console-address
+      - ":9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  minio-init:
+    image: vin-day28-minio:2025-10-15
+    build:
+      context: ./infra/minio
+    restart: "no"
+    mem_limit: 128m
+    networks:
+      - core-net
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      HOME: /tmp
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        i=1
+        ready=0
+        while [ "$$i" -le 30 ]; do
+          if mc --config-dir /tmp/.mc alias set local http://minio:9000 minioadmin "$$MINIO_ROOT_PASSWORD" >/dev/null 2>&1 \
+             && mc --config-dir /tmp/.mc ls local >/dev/null 2>&1 \
+             && mc --config-dir /tmp/.mc mb --ignore-existing local/lake \
+             && mc --config-dir /tmp/.mc mb --ignore-existing local/artifacts \
+             && mc --config-dir /tmp/.mc mb --ignore-existing local/langfuse; then
+            ready=1
+            break
+          fi
+          i=$$((i + 1))
+          sleep 2
+        done
+        if [ "$$ready" -ne 1 ]; then
+          echo "minio-init: failed to initialize MinIO buckets after 30 attempts" >&2
+          exit 1
+        fi
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.3
+    restart: unless-stopped
+    mem_limit: 1g
+    networks:
+      - core-net
+    ports:
+      - "127.0.0.1:28107:6333"
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY}
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+  vllm-embedding:
+    image: vllm/vllm-openai-cpu:v0.35.0
+    platform: linux/amd64
+    restart: unless-stopped
+    mem_limit: 5g
+    shm_size: 512m
+    networks:
+      - models
+    volumes:
+      - ./models:/models:ro
+    environment:
+      VLLM_CPU_KVCACHE_SPACE: "1"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+    command:
+      - "--model"
+      - "/models/paraphrase-multilingual-MiniLM-L12-v2"
+      - "--runner"
+      - "pooling"
+      - "--served-model-name"
+      - "embed"
+      - "--max-model-len"
+      - "512"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 24
+      start_period: 60s
+
+  litellm:
+    image: ghcr.io/berriai/litellm:v1.111.0
+    restart: unless-stopped
+    mem_limit: 2g
+    networks:
+      - core-net
+      - agents-net
+      - models
+      - obs-net
+    ports:
+      - "127.0.0.1:28108:4000"
+    env_file:
+      - .env
+      - .llm.env
+    environment:
+      DATABASE_URL: postgresql://litellm:${LITELLM_DB_PASSWORD}@postgres:5432/litellm
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      vllm-embedding:
+        condition: service_healthy
+    volumes:
+      - ./infra/litellm/config.yaml:/app/config.yaml:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        case "$$LLM_MODEL" in
+          */*) ;;
+          *) export LLM_MODEL="openai/$$LLM_MODEL" ;;
+        esac
+        exec litellm --config /app/config.yaml --port 4000
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=3).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 30s

@@ -2,7 +2,7 @@
 
 | Họ tên | MSSV | GitHub | Vai chính | Vai phụ |
 |---|---|---|---|---|
-| _(điền)_ | | | | |
+| Vũ Lê Đức | 2A202603683 | onedvu315itech | Tất cả | Tất cả |
 
 Vai gợi ý (nhóm 3 người gộp bớt, nhóm 6 người tách riêng):
 - **Platform**: compose, mạng, volume, healthcheck, `make up`, secret/env.

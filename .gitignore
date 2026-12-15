@@ -6,6 +6,7 @@
 *.key
 volumes/
 .work/
+models/
 __pycache__/
 *.pyc
 .venv/

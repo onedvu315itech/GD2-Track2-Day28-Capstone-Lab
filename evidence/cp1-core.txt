@@ -1,0 +1,43 @@
+=== Checkpoint 1 Verification Report ===
+Timestamp (UTC): 2026-12-15T11:02:51Z
+
+--- Docker Compose Status ---
+NAME                         IMAGE                              COMMAND                   SERVICE          CREATED          STATUS                      PORTS
+vin-day28-litellm-1          ghcr.io/berriai/litellm:v1.111.0   "/bin/sh -c 'case \"$…"   litellm          32 minutes ago   Up 22 minutes (healthy)     127.0.0.1:28108->4000/tcp
+vin-day28-minio-1            vin-day28-minio:2025-10-15         "minio server /data …"    minio            32 seconds ago   Up 30 seconds (healthy)     127.0.0.1:28103->9000/tcp, 127.0.0.1:28104->9001/tcp
+vin-day28-minio-init-1       vin-day28-minio:2025-10-15         "/bin/sh -c 'set -eu…"    minio-init       31 seconds ago   Exited (0) 23 seconds ago   
+vin-day28-postgres-1         pgvector/pgvector:pg16             "docker-entrypoint.s…"    postgres         37 minutes ago   Up 37 minutes (healthy)     5432/tcp
+vin-day28-qdrant-1           qdrant/qdrant:v1.20.3              "./entrypoint.sh"         qdrant           37 minutes ago   Up 37 minutes               127.0.0.1:28107->6333/tcp
+vin-day28-vllm-embedding-1   vllm/vllm-openai-cpu:v0.35.0       "vllm serve --model …"    vllm-embedding   28 minutes ago   Up 28 minutes (healthy)
+
+--- Verification Checks (7/7) ---
+[PASS] 1. Check 1: Postgres health, schema, replication & RBAC
+  - pg_isready rc=0: /var/run/postgresql:5432 - accepting connections
+  - \dx includes vector: True
+  - wal_level=logical
+  - day28_publication tables=['crm.accounts', 'erp.credit_requests', 'erp.orders']
+  - serving.account_features exists=True
+  - RBAC cdc: select_crm_rc=0 (count=0), insert_crm_denied=True
+  - RBAC ingest: select_serving_rc=0, write_serving_rollback_rc=0, select_crm_denied=True
+  - RBAC agent_app: select_all_rc=0, delete_credit_req_denied=True, update_credit_req_denied=True, privs(ins_cr,del_cr,ins_crm)=t|f|f
+[PASS] 2. Check 2: MinIO buckets (lake, artifacts, langfuse)
+  - HTTP 200; buckets=['artifacts', 'lake', 'langfuse']; missing=[]
+[PASS] 3. Check 3: Qdrant API key authentication
+  - GET /collections without api-key -> HTTP 401 (Must provide an API key or an Authorization bearer token)
+  - GET /collections with api-key -> HTTP 200 ({"result":{"collections":[]},"status":"ok","time":0.000481894})
+[PASS] 4. Check 4: LiteLLM liveliness & invalid-key rejection
+  - GET /health/liveliness -> HTTP 200 ("I'm alive!")
+  - GET /v1/models (invalid key) -> HTTP 401 ({"error":{"message":"LiteLLM Virtual Key expected. Received=inva****-key, expected to start with 'sk-'.","type":"auth_error","param":null,"code":"401"}})
+[PASS] 5. Check 5: LiteLLM llm Vietnamese chat completion
+  - POST /v1/chat/completions (model=llm, max_tokens=256) -> HTTP 200
+  - Prompt: Hãy giải thích ngắn gọn bằng tiếng Việt (1 câu): hạn mức tín dụng doanh nghiệp là gì?
+  - Response content: Hạn mức tín dụng doanh nghiệp là số tiền tối đa mà ngân hàng hoặc tổ chức cho vay cho phép doanh nghiệp vay hoặc sử dụng trong một khoảng thời gian nhất định.
+[PASS] 6. Check 6: LiteLLM embed 384-dim vector
+  - POST /v1/embeddings (model=embed) -> HTTP 200
+  - Input: Chính sách hạn mức tín dụng doanh nghiệp
+  - Embedding dimension: 384 (expected 384), first4=[0.227039, 0.198853, -0.053192, 0.031883]
+[PASS] 7. Check 7: LiteLLM Prometheus /metrics/
+  - GET /metrics/ -> HTTP 200
+  - Found 451 litellm_* metric sample lines; sample=['litellm_accounting_pending 0.0', 'litellm_accounting_parked 0.0', 'litellm_accounting_oldest_pending_seconds 0.0']
+
+Summary: 7/7 checks passed.

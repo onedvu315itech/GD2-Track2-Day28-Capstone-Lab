@@ -1,0 +1,663 @@
+#!/usr/bin/env python3
+"""Verify Checkpoint 1 Core Infrastructure and write redacted evidence to evidence/cp1-core.txt."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import hmac
+import json
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_ENV_FILE = REPO_ROOT / ".env"
+DEFAULT_LLM_ENV_FILE = REPO_ROOT / ".llm.env"
+DEFAULT_KEYS_FILE = REPO_ROOT / ".work" / "litellm-keys.env"
+DEFAULT_EVIDENCE_FILE = REPO_ROOT / "evidence" / "cp1-core.txt"
+
+MINIO_URL = "http://127.0.0.1:28103"
+QDRANT_URL = "http://127.0.0.1:28107"
+LITELLM_URL = "http://127.0.0.1:28108"
+
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(Bearer\s+)[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(api-key:\s*)[^\s\"']+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "[REDACTED]"),
+    (re.compile(r"(postgresql://)[^:\s]+:[^@\s]+@"), r"\1[REDACTED]@"),
+    (re.compile(r"(Credential=)[^/,\s]+"), r"\1[REDACTED]"),
+    (re.compile(r"(Signature=)[0-9a-fA-F]+"), r"\1[REDACTED]"),
+)
+
+
+@dataclass
+class CheckResult:
+    name: str
+    passed: bool
+    details: list[str]
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    """Parse KEY=VALUE entries from an env file."""
+    if not path.is_file():
+        return {}
+    values: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].lstrip()
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        if key:
+            values[key] = value
+    return values
+
+
+def collect_secrets(
+    env_files: tuple[Path, ...] = (DEFAULT_ENV_FILE, DEFAULT_LLM_ENV_FILE, DEFAULT_KEYS_FILE),
+) -> list[str]:
+    """Collect all non-empty values from secret env files, longest first."""
+    secrets_set: set[str] = set()
+    for path in env_files:
+        for val in parse_env_file(path).values():
+            cleaned = val.strip()
+            if cleaned:
+                secrets_set.add(cleaned)
+    return sorted(secrets_set, key=len, reverse=True)
+
+
+def redact_text(text: str, secret_literals: list[str]) -> str:
+    """Replace all secret literals and credential patterns with [REDACTED]."""
+    redacted = text
+    for secret in secret_literals:
+        if secret:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    for pattern, replacement in REDACTION_PATTERNS:
+        redacted = pattern.sub(replacement, redacted)
+    return redacted
+
+
+def assert_no_secrets_remain(text: str, secret_literals: list[str]) -> None:
+    """Raise RuntimeError if any known secret literal still appears in text."""
+    leaked_count = sum(1 for secret in secret_literals if secret and secret in text)
+    if leaked_count > 0:
+        raise RuntimeError(f"Secret redaction failed: {leaked_count} secret literal(s) remained in output")
+
+
+def _hmac_sha256(key: bytes, msg: str) -> bytes:
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def build_s3_sigv4_headers(
+    method: str,
+    host: str,
+    canonical_uri: str,
+    access_key: str,
+    secret_key: str,
+    region: str = "us-east-1",
+    service: str = "s3",
+    now: dt.datetime | None = None,
+) -> dict[str, str]:
+    """Build AWS SigV4 authorization headers using Python stdlib only."""
+    timestamp = now or dt.datetime.now(dt.timezone.utc)
+    amz_date = timestamp.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = timestamp.strftime("%Y%m%d")
+
+    canonical_headers = (
+        f"host:{host}\n"
+        f"x-amz-content-sha256:{EMPTY_SHA256}\n"
+        f"x-amz-date:{amz_date}\n"
+    )
+    signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    canonical_request = "\n".join(
+        [
+            method.upper(),
+            canonical_uri,
+            "",
+            canonical_headers,
+            signed_headers,
+            EMPTY_SHA256,
+        ]
+    )
+    credential_scope = f"{date_stamp}/{region}/{service}/aws4_request"
+    string_to_sign = "\n".join(
+        [
+            "AWS4-HMAC-SHA256",
+            amz_date,
+            credential_scope,
+            hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+        ]
+    )
+
+    k_date = _hmac_sha256(f"AWS4{secret_key}".encode("utf-8"), date_stamp)
+    k_region = _hmac_sha256(k_date, region)
+    k_service = _hmac_sha256(k_region, service)
+    k_signing = _hmac_sha256(k_service, "aws4_request")
+    signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    authorization = (
+        f"AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, "
+        f"SignedHeaders={signed_headers}, Signature={signature}"
+    )
+    return {
+        "Host": host,
+        "x-amz-content-sha256": EMPTY_SHA256,
+        "x-amz-date": amz_date,
+        "Authorization": authorization,
+    }
+
+
+def http_request(
+    method: str,
+    url: str,
+    headers: dict[str, str] | None = None,
+    json_body: dict[str, Any] | None = None,
+    timeout: float = 60.0,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> tuple[int, str]:
+    """Perform an HTTP request and return (status_code, response_body_text) without raising on 4xx/5xx."""
+    req_headers = dict(headers or {})
+    data: bytes | None = None
+    if json_body is not None:
+        req_headers.setdefault("Content-Type", "application/json")
+        data = json.dumps(json_body).encode("utf-8")
+
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None)
+            if status is None and hasattr(resp, "getcode"):
+                status = resp.getcode()
+            body = resp.read().decode("utf-8", errors="replace")
+            return int(status), body
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        return int(exc.code), body
+
+
+def _run_compose_exec(
+    args: list[str],
+    env_vars: dict[str, str] | None = None,
+    project_dir: Path = REPO_ROOT,
+) -> subprocess.CompletedProcess[str]:
+    cmd = ["docker", "compose", "exec", "-T"]
+    for k, v in (env_vars or {}).items():
+        cmd.extend(["-e", f"{k}={v}"])
+    cmd.extend(args)
+    return subprocess.run(
+        cmd,
+        cwd=project_dir,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+
+
+def _psql_exec(
+    user: str,
+    password: str,
+    database: str,
+    sql: str,
+    tuples_only: bool = True,
+    host: str | None = "127.0.0.1",
+) -> subprocess.CompletedProcess[str]:
+    psql_args = ["postgres", "psql", "-v", "ON_ERROR_STOP=1"]
+    if host:
+        psql_args.extend(["-h", host])
+    psql_args.extend(["-U", user, "-d", database])
+    if tuples_only:
+        psql_args.extend(["-At"])
+    psql_args.extend(["-c", sql])
+    return _run_compose_exec(psql_args, env_vars={"PGPASSWORD": password})
+
+
+def check_postgres(env_vals: dict[str, str]) -> CheckResult:
+    """Check 1: pg_isready, pgvector, wal_level, publication, tables, and RBAC grants."""
+    details: list[str] = []
+    ok = True
+
+    pg_admin_pw = env_vals.get("PG_ADMIN_PASSWORD", "")
+    cdc_pw = env_vals.get("CDC_PASSWORD", "")
+    ingest_pw = env_vals.get("INGEST_DB_PASSWORD", "")
+    app_pw = env_vals.get("APP_DB_PASSWORD", "")
+    if not all([pg_admin_pw, cdc_pw, ingest_pw, app_pw]):
+        return CheckResult(
+            name="Check 1: Postgres health, schema, replication & RBAC",
+            passed=False,
+            details=["Missing Postgres passwords in .env"],
+        )
+
+    ready = _run_compose_exec(["postgres", "pg_isready", "-U", "postgres", "-d", "capstone"])
+    details.append(f"pg_isready rc={ready.returncode}: {ready.stdout.strip() or ready.stderr.strip()}")
+    if ready.returncode != 0:
+        ok = False
+
+    dx = _psql_exec("postgres", pg_admin_pw, "capstone", r"\dx", tuples_only=False)
+    dx_out = dx.stdout.strip()
+    has_vector = dx.returncode == 0 and "vector" in dx_out
+    details.append(f"\\dx includes vector: {has_vector}")
+    if not has_vector:
+        ok = False
+        details.append(f"\\dx output: {dx_out} {dx.stderr.strip()}")
+
+    wal = _psql_exec("postgres", pg_admin_pw, "capstone", "SHOW wal_level;")
+    wal_level = wal.stdout.strip()
+    details.append(f"wal_level={wal_level}")
+    if wal.returncode != 0 or wal_level != "logical":
+        ok = False
+
+    pub = _psql_exec(
+        "postgres",
+        pg_admin_pw,
+        "capstone",
+        "SELECT schemaname || '.' || tablename FROM pg_publication_tables "
+        "WHERE pubname = 'day28_publication' ORDER BY schemaname, tablename;",
+    )
+    pub_tables = [line.strip() for line in pub.stdout.splitlines() if line.strip()]
+    expected_pub = ["crm.accounts", "erp.credit_requests", "erp.orders"]
+    details.append(f"day28_publication tables={pub_tables}")
+    if pub.returncode != 0 or sorted(pub_tables) != sorted(expected_pub):
+        ok = False
+
+    serving_tbl = _psql_exec(
+        "postgres",
+        pg_admin_pw,
+        "capstone",
+        "SELECT to_regclass('serving.account_features');",
+    )
+    serving_exists = serving_tbl.returncode == 0 and serving_tbl.stdout.strip() == "serving.account_features"
+    details.append(f"serving.account_features exists={serving_exists}")
+    if not serving_exists:
+        ok = False
+
+    # Least-privilege RBAC tests over TCP (127.0.0.1) so scram-sha-256 passwords are verified.
+    cdc_sel = _psql_exec("cdc", cdc_pw, "capstone", "SELECT COUNT(*) FROM crm.accounts;")
+    cdc_ins = _psql_exec(
+        "cdc",
+        cdc_pw,
+        "capstone",
+        "INSERT INTO crm.accounts (id, display_name, region, segment, status, credit_vnd) "
+        "VALUES ('rbac_probe', 'Probe', 'HN', 'sme', 'active', 0);",
+    )
+    cdc_ok = cdc_sel.returncode == 0 and cdc_ins.returncode != 0 and "permission denied" in cdc_ins.stderr.lower()
+    details.append(
+        f"RBAC cdc: select_crm_rc={cdc_sel.returncode} (count={cdc_sel.stdout.strip()}), "
+        f"insert_crm_denied={cdc_ins.returncode != 0}"
+    )
+    if not cdc_ok:
+        ok = False
+
+    ingest_sel = _psql_exec("ingest", ingest_pw, "capstone", "SELECT COUNT(*) FROM serving.account_features;")
+    ingest_wr = _psql_exec(
+        "ingest",
+        ingest_pw,
+        "capstone",
+        "BEGIN; INSERT INTO serving.account_features "
+        "(account_id, display_name, region, segment, status, credit_vnd, gold_version) "
+        "VALUES ('rbac_probe', 'Probe', 'HN', 'sme', 'active', 0, 1); ROLLBACK;",
+    )
+    ingest_crm = _psql_exec("ingest", ingest_pw, "capstone", "SELECT COUNT(*) FROM crm.accounts;")
+    ingest_ok = (
+        ingest_sel.returncode == 0
+        and ingest_wr.returncode == 0
+        and ingest_crm.returncode != 0
+        and "permission denied" in ingest_crm.stderr.lower()
+    )
+    details.append(
+        f"RBAC ingest: select_serving_rc={ingest_sel.returncode}, write_serving_rollback_rc={ingest_wr.returncode}, "
+        f"select_crm_denied={ingest_crm.returncode != 0}"
+    )
+    if not ingest_ok:
+        ok = False
+
+    app_sel = _psql_exec(
+        "agent_app",
+        app_pw,
+        "capstone",
+        "SELECT (SELECT COUNT(*) FROM crm.accounts), "
+        "(SELECT COUNT(*) FROM erp.orders), "
+        "(SELECT COUNT(*) FROM serving.account_features);",
+    )
+    app_del = _psql_exec("agent_app", app_pw, "capstone", "DELETE FROM erp.credit_requests;")
+    app_upd = _psql_exec("agent_app", app_pw, "capstone", "UPDATE erp.credit_requests SET reason = 'x';")
+    app_privs = _psql_exec(
+        "agent_app",
+        app_pw,
+        "capstone",
+        "SELECT has_table_privilege('agent_app', 'erp.credit_requests', 'INSERT'), "
+        "has_table_privilege('agent_app', 'erp.credit_requests', 'DELETE'), "
+        "has_table_privilege('agent_app', 'crm.accounts', 'INSERT');",
+    )
+    app_ok = (
+        app_sel.returncode == 0
+        and app_del.returncode != 0
+        and "permission denied" in app_del.stderr.lower()
+        and app_upd.returncode != 0
+        and "permission denied" in app_upd.stderr.lower()
+        and app_privs.returncode == 0
+        and app_privs.stdout.strip() == "t|f|f"
+    )
+    details.append(
+        f"RBAC agent_app: select_all_rc={app_sel.returncode}, delete_credit_req_denied={app_del.returncode != 0}, "
+        f"update_credit_req_denied={app_upd.returncode != 0}, privs(ins_cr,del_cr,ins_crm)={app_privs.stdout.strip()}"
+    )
+    if not app_ok:
+        ok = False
+
+    return CheckResult(
+        name="Check 1: Postgres health, schema, replication & RBAC",
+        passed=ok,
+        details=details,
+    )
+
+
+def check_minio(env_vals: dict[str, str], minio_url: str = MINIO_URL) -> CheckResult:
+    """Check 2: MinIO buckets lake, artifacts, langfuse exist via S3 SigV4 GET /."""
+    secret_key = env_vals.get("MINIO_ROOT_PASSWORD", "")
+    if not secret_key:
+        return CheckResult(
+            name="Check 2: MinIO buckets (lake, artifacts, langfuse)",
+            passed=False,
+            details=["Missing MINIO_ROOT_PASSWORD in .env"],
+        )
+
+    host = minio_url.replace("http://", "").replace("https://", "").split("/", 1)[0]
+    headers = build_s3_sigv4_headers(
+        method="GET",
+        host=host,
+        canonical_uri="/",
+        access_key="minioadmin",
+        secret_key=secret_key,
+    )
+    status, body = http_request("GET", f"{minio_url.rstrip('/')}/", headers=headers, timeout=15.0)
+    if status != 200:
+        return CheckResult(
+            name="Check 2: MinIO buckets (lake, artifacts, langfuse)",
+            passed=False,
+            details=[f"GET {minio_url}/ returned HTTP {status}: {body[:300]}"],
+        )
+
+    root = ET.fromstring(body)
+    buckets = sorted(elem.text.strip() for elem in root.findall(".//{*}Bucket/{*}Name") if elem.text)
+    required = ["artifacts", "lake", "langfuse"]
+    missing = [b for b in required if b not in buckets]
+    passed = len(missing) == 0
+    return CheckResult(
+        name="Check 2: MinIO buckets (lake, artifacts, langfuse)",
+        passed=passed,
+        details=[f"HTTP 200; buckets={buckets}; missing={missing}"],
+    )
+
+
+def check_qdrant(env_vals: dict[str, str], qdrant_url: str = QDRANT_URL) -> CheckResult:
+    """Check 3: Qdrant /collections returns 401 without api-key and 200 with api-key."""
+    api_key = env_vals.get("QDRANT_API_KEY", "")
+    if not api_key:
+        return CheckResult(
+            name="Check 3: Qdrant API key authentication",
+            passed=False,
+            details=["Missing QDRANT_API_KEY in .env"],
+        )
+
+    unauth_status, unauth_body = http_request("GET", f"{qdrant_url.rstrip('/')}/collections", timeout=15.0)
+    auth_status, auth_body = http_request(
+        "GET",
+        f"{qdrant_url.rstrip('/')}/collections",
+        headers={"api-key": api_key},
+        timeout=15.0,
+    )
+    passed = unauth_status == 401 and auth_status == 200
+    return CheckResult(
+        name="Check 3: Qdrant API key authentication",
+        passed=passed,
+        details=[
+            f"GET /collections without api-key -> HTTP {unauth_status} ({unauth_body[:120].strip()})",
+            f"GET /collections with api-key -> HTTP {auth_status} ({auth_body[:200].strip()})",
+        ],
+    )
+
+
+def check_litellm_auth(litellm_url: str = LITELLM_URL) -> CheckResult:
+    """Check 4: LiteLLM /health/liveliness returns 200 and invalid bearer key returns 401."""
+    live_status, live_body = http_request("GET", f"{litellm_url.rstrip('/')}/health/liveliness", timeout=15.0)
+    invalid_status, invalid_body = http_request(
+        "GET",
+        f"{litellm_url.rstrip('/')}/v1/models",
+        headers={"Authorization": "Bearer invalid-test-key"},
+        timeout=15.0,
+    )
+    passed = live_status == 200 and invalid_status == 401
+    return CheckResult(
+        name="Check 4: LiteLLM liveliness & invalid-key rejection",
+        passed=passed,
+        details=[
+            f"GET /health/liveliness -> HTTP {live_status} ({live_body[:120].strip()})",
+            f"GET /v1/models (invalid key) -> HTTP {invalid_status} ({invalid_body[:160].strip()})",
+        ],
+    )
+
+
+def check_litellm_chat(keys_vals: dict[str, str], litellm_url: str = LITELLM_URL) -> CheckResult:
+    """Check 5: POST /v1/chat/completions with model=llm returns valid Vietnamese response."""
+    api_key = keys_vals.get("LITELLM_KEY_AGENT_API", "")
+    if not api_key:
+        return CheckResult(
+            name="Check 5: LiteLLM llm Vietnamese chat completion",
+            passed=False,
+            details=["Missing LITELLM_KEY_AGENT_API in .work/litellm-keys.env"],
+        )
+
+    prompt = "Hãy giải thích ngắn gọn bằng tiếng Việt (1 câu): hạn mức tín dụng doanh nghiệp là gì?"
+    status, body = http_request(
+        "POST",
+        f"{litellm_url.rstrip('/')}/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json_body={
+            "model": "llm",
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 256,
+        },
+        timeout=60.0,
+    )
+    content = ""
+    if status == 200:
+        parsed = json.loads(body)
+        choices = parsed.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            content = str(msg.get("content") or "").strip()
+
+    passed = status == 200 and len(content) > 0
+    return CheckResult(
+        name="Check 5: LiteLLM llm Vietnamese chat completion",
+        passed=passed,
+        details=[
+            f"POST /v1/chat/completions (model=llm, max_tokens=256) -> HTTP {status}",
+            f"Prompt: {prompt}",
+            f"Response content: {content or body[:300]}",
+        ],
+    )
+
+
+def check_litellm_embed(keys_vals: dict[str, str], litellm_url: str = LITELLM_URL) -> CheckResult:
+    """Check 6: POST /v1/embeddings with model=embed returns a 384-dim vector."""
+    api_key = keys_vals.get("LITELLM_KEY_PIPELINE") or keys_vals.get("LITELLM_KEY_AGENT_API", "")
+    if not api_key:
+        return CheckResult(
+            name="Check 6: LiteLLM embed 384-dim vector",
+            passed=False,
+            details=["Missing LITELLM_KEY_PIPELINE / LITELLM_KEY_AGENT_API in .work/litellm-keys.env"],
+        )
+
+    text_input = "Chính sách hạn mức tín dụng doanh nghiệp"
+    status, body = http_request(
+        "POST",
+        f"{litellm_url.rstrip('/')}/v1/embeddings",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json_body={"model": "embed", "input": text_input},
+        timeout=60.0,
+    )
+    dim = 0
+    sample_vals: list[float] = []
+    if status == 200:
+        parsed = json.loads(body)
+        data = parsed.get("data") or []
+        if data and isinstance(data[0], dict):
+            emb = data[0].get("embedding") or []
+            if isinstance(emb, list):
+                dim = len(emb)
+                sample_vals = [round(float(x), 6) for x in emb[:4]]
+
+    passed = status == 200 and dim == 384
+    return CheckResult(
+        name="Check 6: LiteLLM embed 384-dim vector",
+        passed=passed,
+        details=[
+            f"POST /v1/embeddings (model=embed) -> HTTP {status}",
+            f"Input: {text_input}",
+            f"Embedding dimension: {dim} (expected 384), first4={sample_vals}",
+        ],
+    )
+
+
+def check_litellm_metrics(litellm_url: str = LITELLM_URL) -> CheckResult:
+    """Check 7: GET /metrics/ returns 200 and contains litellm_ Prometheus metrics."""
+    status, body = http_request("GET", f"{litellm_url.rstrip('/')}/metrics/", timeout=15.0)
+    litellm_lines = [line for line in body.splitlines() if line.startswith("litellm_")]
+    passed = status == 200 and "litellm_" in body
+    return CheckResult(
+        name="Check 7: LiteLLM Prometheus /metrics/",
+        passed=passed,
+        details=[
+            f"GET /metrics/ -> HTTP {status}",
+            f"Found {len(litellm_lines)} litellm_* metric sample lines; sample={litellm_lines[:3]}",
+        ],
+    )
+
+
+def format_report(results: list[CheckResult], compose_ps_output: str, timestamp: str) -> str:
+    """Format verification results into a human-readable report."""
+    lines: list[str] = [
+        "=== Checkpoint 1 Verification Report ===",
+        f"Timestamp (UTC): {timestamp}",
+        "",
+        "--- Docker Compose Status ---",
+        compose_ps_output.strip() or "(unavailable)",
+        "",
+        "--- Verification Checks (7/7) ---",
+    ]
+    for idx, res in enumerate(results, start=1):
+        status = "PASS" if res.passed else "FAIL"
+        lines.append(f"[{status}] {idx}. {res.name}")
+        for detail in res.details:
+            lines.append(f"  - {detail}")
+    passed_count = sum(1 for r in results if r.passed)
+    lines.extend(["", f"Summary: {passed_count}/{len(results)} checks passed."])
+    return "\n".join(lines) + "\n"
+
+
+def run_checkpoint_1(
+    evidence_file: Path = DEFAULT_EVIDENCE_FILE,
+    env_file: Path = DEFAULT_ENV_FILE,
+    llm_env_file: Path = DEFAULT_LLM_ENV_FILE,
+    keys_file: Path = DEFAULT_KEYS_FILE,
+) -> tuple[bool, str]:
+    """Run all 7 Checkpoint 1 checks, redact secrets, write evidence, and verify zero leaks."""
+    env_vals = parse_env_file(env_file)
+    keys_vals = parse_env_file(keys_file)
+    secrets = collect_secrets((env_file, llm_env_file, keys_file))
+
+    ps_proc = subprocess.run(
+        ["docker", "compose", "ps", "-a"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    compose_ps_output = ps_proc.stdout or ps_proc.stderr
+
+    results = [
+        check_postgres(env_vals),
+        check_minio(env_vals),
+        check_qdrant(env_vals),
+        check_litellm_auth(),
+        check_litellm_chat(keys_vals),
+        check_litellm_embed(keys_vals),
+        check_litellm_metrics(),
+    ]
+
+    timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    raw_report = format_report(results, compose_ps_output, timestamp)
+    redacted_report = redact_text(raw_report, secrets)
+    assert_no_secrets_remain(redacted_report, secrets)
+
+    evidence_file.parent.mkdir(parents=True, exist_ok=True)
+    evidence_file.write_text(redacted_report, encoding="utf-8", newline="\n")
+
+    written = evidence_file.read_text(encoding="utf-8")
+    assert_no_secrets_remain(written, secrets)
+
+    all_passed = all(r.passed for r in results)
+    return all_passed, redacted_report
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Verify live Checkpoint infrastructure and write redacted evidence."
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=int,
+        default=1,
+        help="Checkpoint number to verify (default: 1).",
+    )
+    parser.add_argument(
+        "--evidence",
+        type=Path,
+        default=DEFAULT_EVIDENCE_FILE,
+        help=f"Output evidence file path (default: {DEFAULT_EVIDENCE_FILE}).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.checkpoint != 1:
+        print(f"ERROR: Unsupported checkpoint {args.checkpoint}; only --checkpoint 1 is implemented.", file=sys.stderr)
+        return 2
+
+    evidence_path = args.evidence
+    if not evidence_path.is_absolute():
+        evidence_path = (REPO_ROOT / evidence_path).resolve()
+
+    try:
+        all_passed, report = run_checkpoint_1(evidence_file=evidence_path)
+    except Exception as exc:
+        print(f"ERROR: Verification aborted: {exc}", file=sys.stderr)
+        return 1
+
+    print(report, end="")
+    return 0 if all_passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
