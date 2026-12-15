@@ -1,5 +1,5 @@
 PYTHON ?= python
-CP ?= 2
+CP ?= 3
 
 .PHONY: models up stop status verify test
 

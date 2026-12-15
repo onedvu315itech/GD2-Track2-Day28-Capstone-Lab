@@ -245,7 +245,7 @@ class TestCheckpoint2Infra(unittest.TestCase):
 
     def test_06_makefile_cp2_workflow(self) -> None:
         text = (ROOT / "Makefile").read_text(encoding="utf-8")
-        self.assertRegex(text, r"(?m)^CP\s*\?=\s*2\b")
+        self.assertRegex(text, r"(?m)^CP\s*\?=\s*[2-9]\b")
         up_block = re.search(r"(?ms)^up:\s*\n((?:\t[^\n]*\n)+)", text)
         self.assertIsNotNone(up_block, "Makefile must define up: recipe")
         up_recipe = up_block.group(1)  # type: ignore[union-attr]

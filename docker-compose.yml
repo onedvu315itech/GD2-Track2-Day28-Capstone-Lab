@@ -282,3 +282,151 @@ services:
       - ./infra/debezium/connector.json:/config/connector.json:ro
       - ./infra/debezium/register-cdc.sh:/config/register-cdc.sh:ro
     entrypoint: ["/bin/sh", "/config/register-cdc.sh"]
+
+  pipeline:
+    image: vin-day28-pipeline:latest
+    build:
+      context: ./services/pipeline
+    restart: unless-stopped
+    mem_limit: 1536m
+    networks:
+      - core-net
+      - agents-net
+      - obs-net
+    ports:
+      - "127.0.0.1:28116:8000"
+    volumes:
+      - ./data:/data:ro
+      - ./.work:/work:ro
+    environment:
+      PIPELINE_TOKEN: ${PIPELINE_TOKEN}
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET: lake
+      KAFKA_BOOTSTRAP: kafka:9092
+      PG_HOST: postgres
+      PG_PORT: "5432"
+      PG_DB: capstone
+      PG_USER: ingest
+      PG_PASSWORD: ${INGEST_DB_PASSWORD}
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY}
+      LITELLM_URL: http://litellm:4000
+      LITELLM_KEYS_FILE: /work/litellm-keys.env
+      DOCS_PATH: /data/documents.json
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      litellm:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 15s
+
+  airflow-init:
+    image: apache/airflow:2.11.1-python3.11
+    restart: "no"
+    mem_limit: 768m
+    networks:
+      - core-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@postgres:5432/airflow
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_DB_PASSWORD}
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+        airflow db migrate
+        airflow users create \
+          --username admin \
+          --firstname Admin \
+          --lastname Day28 \
+          --role Admin \
+          --email admin@day28.local \
+          --password "$$AIRFLOW_ADMIN_PASSWORD" || true
+
+  airflow-webserver:
+    image: apache/airflow:2.11.1-python3.11
+    restart: unless-stopped
+    mem_limit: 1536m
+    networks:
+      - core-net
+      - agents-net
+    ports:
+      - "127.0.0.1:28102:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+      pipeline:
+        condition: service_healthy
+    volumes:
+      - ./services/airflow/dags:/opt/airflow/dags:ro
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@postgres:5432/airflow
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__WEBSERVER__WORKERS: "1"
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${JWT_SECRET}
+      AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth
+      PIPELINE_TOKEN: ${PIPELINE_TOKEN}
+      PIPELINE_URL: http://pipeline:8000
+    command: ["webserver"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 24
+      start_period: 30s
+
+  airflow-scheduler:
+    image: apache/airflow:2.11.1-python3.11
+    restart: unless-stopped
+    mem_limit: 1200m
+    networks:
+      - core-net
+      - agents-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+      pipeline:
+        condition: service_healthy
+    volumes:
+      - ./services/airflow/dags:/opt/airflow/dags:ro
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@postgres:5432/airflow
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${JWT_SECRET}
+      AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
+      AIRFLOW__CORE__PARALLELISM: "4"
+      AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "4"
+      AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: "30"
+      PIPELINE_TOKEN: ${PIPELINE_TOKEN}
+      PIPELINE_URL: http://pipeline:8000
+    command: ["scheduler"]
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --local"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 30s

@@ -1,0 +1,46 @@
+=== Checkpoint 3 Verification Report ===
+Timestamp (UTC): 2026-12-15T15:03:53Z
+
+--- Docker Compose Status ---
+NAME                            IMAGE                                  COMMAND                   SERVICE             CREATED             STATUS                       PORTS
+vin-day28-airflow-init-1        apache/airflow:2.11.1-python3.11       "/bin/bash -c 'set -…"    airflow-init        3 minutes ago       Exited (0) 2 minutes ago     
+vin-day28-airflow-scheduler-1   apache/airflow:2.11.1-python3.11       "/usr/bin/dumb-init …"    airflow-scheduler   3 minutes ago       Up 2 minutes (healthy)       8080/tcp
+vin-day28-airflow-webserver-1   apache/airflow:2.11.1-python3.11       "/usr/bin/dumb-init …"    airflow-webserver   3 minutes ago       Up 2 minutes (healthy)       127.0.0.1:28102->8080/tcp
+vin-day28-connect-1             quay.io/debezium/connect:3.2.0.Final   "/docker-entrypoint.…"    connect             2 hours ago         Up 2 hours (healthy)         127.0.0.1:28115->8083/tcp
+vin-day28-kafka-1               apache/kafka:3.9.1                     "/__cacert_entrypoin…"    kafka               2 hours ago         Up 2 hours (healthy)         9092/tcp
+vin-day28-litellm-1             ghcr.io/berriai/litellm:v1.111.0       "/bin/sh -c 'case \"$…"   litellm             5 hours ago         Up 2 hours (healthy)         127.0.0.1:28108->4000/tcp
+vin-day28-minio-1               vin-day28-minio:2025-10-15             "minio server /data …"    minio               3 minutes ago       Up 2 minutes (healthy)       127.0.0.1:28103->9000/tcp, 127.0.0.1:28104->9001/tcp
+vin-day28-minio-init-1          vin-day28-minio:2025-10-15             "/bin/sh -c 'set -eu…"    minio-init          3 minutes ago       Exited (0) 2 minutes ago     
+vin-day28-pipeline-1            vin-day28-pipeline:latest              "uvicorn app.main:ap…"    pipeline            3 minutes ago       Up 2 minutes (healthy)       127.0.0.1:28116->8000/tcp
+vin-day28-postgres-1            pgvector/pgvector:pg16                 "docker-entrypoint.s…"    postgres            5 hours ago         Up 2 hours (healthy)         5432/tcp
+vin-day28-qdrant-1              qdrant/qdrant:v1.20.3                  "./entrypoint.sh"         qdrant              5 hours ago         Up 2 hours                   127.0.0.1:28107->6333/tcp
+vin-day28-register-cdc-1        quay.io/debezium/connect:3.2.0.Final   "/bin/sh /config/reg…"    register-cdc        2 hours ago         Exited (0) 2 minutes ago     
+vin-day28-vllm-embedding-1      vllm/vllm-openai-cpu:v0.35.0           "vllm serve --model …"    vllm-embedding      About an hour ago   Up About an hour (healthy)
+
+--- Verification Checks (5/5) ---
+[PASS] 1. Check 1: CDC -> Gold -> Serving end-to-end (C-1001)
+  - Before update: gold_version=1, GET /facts/C-1001 HTTP 200, credit_vnd=100000000
+  - Postgres C-1001: segment=sme, orig_credit=100000000, target_credit=101000000
+  - Post-update DAG run: dag_run_id=verify_cp3_upd_1797346947343 state=success
+  - After update: gold_version=2 (was 1), GET /facts/C-1001 HTTP 200 credit_vnd=101000000, serving.account_features=(credit_vnd=101000000, gold_version=2)
+  - Restore C-1001: dag_run_id=verify_cp3_restore_1797346963500 state=success, /facts credit_vnd=100000000 (expected 100000000, ok=True)
+[PASS] 2. Check 2: Contract gate blocks Gold + quarantine + recovery (C-1002)
+  - Before violation: C-1002.credit_vnd=1675000000, gold_version=3
+  - Triggered violation run: dag_run_id=verify_cp3_bad_1797346977083 state=failed
+  - Violation inspection: failed_run_id=verify_cp3_bad_1797346977083, contract_check=failed (try=1), silver_to_gold=upstream_failed, publish=upstream_failed, gold_version=3 (expected unchanged 3), MinIO quarantine HTTP 200 count=1 sample=['quarantine/20261215T150302_489161Z_verify_cp3_bad_1797346977083_silver.json']
+  - Recovery after restore (C-1002.credit_vnd=1675000000): dag_run_id=verify_cp3_recover_1797346989946 state=success, gold_version=4 (was 3, ok=True)
+[PASS] 3. Check 3: Delete propagation (C-9999)
+  - After INSERT C-9999: dag_run_id=verify_cp3_ins_1797347011909 state=success, GET /facts/C-9999 -> HTTP 200
+  - After DELETE C-9999: dag_run_id=verify_cp3_del_1797347020726 state=success, GET /facts/C-9999 -> HTTP 404, serving.account_features count=0
+[PASS] 4. Check 4: Idempotent bronze replay
+  - Call 1 POST /steps/bronze -> HTTP 200: {"step":"bronze","changed":false,"rows":0,"quarantined":0,"quarantine_key":null}
+  - Call 2 POST /steps/bronze -> HTTP 200: {"step":"bronze","changed":false,"rows":0,"quarantined":0,"quarantine_key":null} (changed=False)
+  - bronze/cdc row count: before_call2=2513, after_call2=2513
+[PASS] 5. Check 5: Documents -> Qdrant semantic search, lineage & metrics
+  - Qdrant collection `docs` points_count=42 (>=40)
+  - LiteLLM embed query HTTP 200, dim=384
+  - Qdrant search HTTP 200, top3=["DOC-ORDER-05(cat=order, score=0.6316396, title='Quy tắc đối soát công nợ ERP và kiểm tra đơn hàng ')", "DOC-CREDIT-08(cat=credit, score=0.6259083, title='Thẩm quyền kiểm soát nội bộ và phê duyệt đặc biệt ')", "DOC-VENDOR-04(cat=vendor, score=0.61016816, title='Chính sách thanh toán và đối soát công nợ với nhà ')"]
+  - GET /lineage/events?limit=20 -> HTTP 200, events_count=20
+  - GET /metrics -> HTTP 200, day28_pipeline_steps_total=True, day28_pipeline_gold_version=True
+
+Summary: 5/5 checks passed.

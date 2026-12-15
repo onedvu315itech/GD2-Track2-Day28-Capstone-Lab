@@ -1,0 +1,395 @@
+apiVersion: v2.2.2
+kind: DataContract
+id: vin-day28-silver-contract
+version: 1.0.0
+status: active
+name: Vin-Day28 Lakehouse Silver Data Contract
+description: >
+  ODCS-style SQL data quality contract enforced on Silver Delta views before
+  Gold aggregation or Qdrant embedding. Every check returns a single integer
+  violation count (0 = pass, >0 = fail and quarantine with HTTP 422).
+
+datasets:
+  accounts:
+    table: silver/accounts
+    view: silver_accounts
+    checks:
+      - name: accounts_non_empty
+        description: silver_accounts must contain at least one row.
+        sql: >-
+          SELECT CASE WHEN COUNT(*) = 0 THEN 1 ELSE 0 END AS violations
+          FROM silver_accounts
+        sample_sql: >-
+          SELECT 'silver_accounts is empty' AS violation_detail
+
+      - name: accounts_unique_id
+        description: Account primary key id must be unique.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM (
+            SELECT id FROM silver_accounts GROUP BY id HAVING COUNT(*) > 1
+          )
+        sample_sql: >-
+          SELECT id, COUNT(*) AS duplicate_count
+          FROM silver_accounts
+          GROUP BY id
+          HAVING COUNT(*) > 1
+          LIMIT 50
+
+      - name: accounts_id_format
+        description: Account id must match ^C-[0-9]+$.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_accounts
+          WHERE id IS NULL OR NOT regexp_matches(id, '^C-[0-9]+$')
+        sample_sql: >-
+          SELECT id, display_name, segment
+          FROM silver_accounts
+          WHERE id IS NULL OR NOT regexp_matches(id, '^C-[0-9]+$')
+          LIMIT 50
+
+      - name: accounts_non_empty_strings
+        description: id, display_name, and region must be non-null and non-empty.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_accounts
+          WHERE id IS NULL OR trim(id) = ''
+             OR display_name IS NULL OR trim(display_name) = ''
+             OR region IS NULL OR trim(region) = ''
+        sample_sql: >-
+          SELECT id, display_name, region
+          FROM silver_accounts
+          WHERE id IS NULL OR trim(id) = ''
+             OR display_name IS NULL OR trim(display_name) = ''
+             OR region IS NULL OR trim(region) = ''
+          LIMIT 50
+
+      - name: accounts_valid_segment
+        description: segment must be one of sme, mid, enterprise.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_accounts
+          WHERE segment IS NULL OR segment NOT IN ('sme', 'mid', 'enterprise')
+        sample_sql: >-
+          SELECT id, display_name, segment
+          FROM silver_accounts
+          WHERE segment IS NULL OR segment NOT IN ('sme', 'mid', 'enterprise')
+          LIMIT 50
+
+      - name: accounts_valid_status
+        description: status must be one of active, paused, pending.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_accounts
+          WHERE status IS NULL OR status NOT IN ('active', 'paused', 'pending')
+        sample_sql: >-
+          SELECT id, display_name, status
+          FROM silver_accounts
+          WHERE status IS NULL OR status NOT IN ('active', 'paused', 'pending')
+          LIMIT 50
+
+      - name: accounts_non_negative_credit
+        description: credit_vnd must be non-null and >= 0.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_accounts
+          WHERE credit_vnd IS NULL OR credit_vnd < 0
+        sample_sql: >-
+          SELECT id, display_name, segment, credit_vnd
+          FROM silver_accounts
+          WHERE credit_vnd IS NULL OR credit_vnd < 0
+          LIMIT 50
+
+      - name: accounts_segment_credit_cap
+        description: >
+          credit_vnd must not exceed segment cap (sme <= 400M, mid <= 2B, enterprise <= 10B).
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_accounts
+          WHERE (segment = 'sme' AND credit_vnd > 400000000)
+             OR (segment = 'mid' AND credit_vnd > 2000000000)
+             OR (segment = 'enterprise' AND credit_vnd > 10000000000)
+        sample_sql: >-
+          SELECT id, display_name, segment, credit_vnd
+          FROM silver_accounts
+          WHERE (segment = 'sme' AND credit_vnd > 400000000)
+             OR (segment = 'mid' AND credit_vnd > 2000000000)
+             OR (segment = 'enterprise' AND credit_vnd > 10000000000)
+          LIMIT 50
+
+  orders:
+    table: silver/orders
+    view: silver_orders
+    checks:
+      - name: orders_non_empty
+        description: silver_orders must contain at least one row.
+        sql: >-
+          SELECT CASE WHEN COUNT(*) = 0 THEN 1 ELSE 0 END AS violations
+          FROM silver_orders
+        sample_sql: >-
+          SELECT 'silver_orders is empty' AS violation_detail
+
+      - name: orders_unique_id
+        description: Order primary key id must be unique.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM (
+            SELECT id FROM silver_orders GROUP BY id HAVING COUNT(*) > 1
+          )
+        sample_sql: >-
+          SELECT id, COUNT(*) AS duplicate_count
+          FROM silver_orders
+          GROUP BY id
+          HAVING COUNT(*) > 1
+          LIMIT 50
+
+      - name: orders_id_format
+        description: Order id must match ^O-[0-9]+$.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_orders
+          WHERE id IS NULL OR NOT regexp_matches(id, '^O-[0-9]+$')
+        sample_sql: >-
+          SELECT id, account_id, amount_vnd, status
+          FROM silver_orders
+          WHERE id IS NULL OR NOT regexp_matches(id, '^O-[0-9]+$')
+          LIMIT 50
+
+      - name: orders_non_empty_strings
+        description: id and account_id must be non-null and non-empty.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_orders
+          WHERE id IS NULL OR trim(id) = ''
+             OR account_id IS NULL OR trim(account_id) = ''
+        sample_sql: >-
+          SELECT id, account_id, amount_vnd, status
+          FROM silver_orders
+          WHERE id IS NULL OR trim(id) = ''
+             OR account_id IS NULL OR trim(account_id) = ''
+          LIMIT 50
+
+      - name: orders_valid_status
+        description: status must be one of draft, confirmed, paid.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_orders
+          WHERE status IS NULL OR status NOT IN ('draft', 'confirmed', 'paid')
+        sample_sql: >-
+          SELECT id, account_id, status, amount_vnd
+          FROM silver_orders
+          WHERE status IS NULL OR status NOT IN ('draft', 'confirmed', 'paid')
+          LIMIT 50
+
+      - name: orders_non_negative_amount
+        description: amount_vnd must be non-null and >= 0.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_orders
+          WHERE amount_vnd IS NULL OR amount_vnd < 0
+        sample_sql: >-
+          SELECT id, account_id, amount_vnd, status
+          FROM silver_orders
+          WHERE amount_vnd IS NULL OR amount_vnd < 0
+          LIMIT 50
+
+      - name: orders_account_fk_exists
+        description: Every order account_id must exist in silver_accounts.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_orders o
+          LEFT JOIN silver_accounts a ON o.account_id = a.id
+          WHERE a.id IS NULL
+        sample_sql: >-
+          SELECT o.id, o.account_id, o.amount_vnd, o.status
+          FROM silver_orders o
+          LEFT JOIN silver_accounts a ON o.account_id = a.id
+          WHERE a.id IS NULL
+          LIMIT 50
+
+  credit_requests:
+    table: silver/credit_requests
+    view: silver_credit_requests
+    checks:
+      - name: credit_requests_non_empty
+        description: silver_credit_requests must contain at least one row.
+        sql: >-
+          SELECT CASE WHEN COUNT(*) = 0 THEN 1 ELSE 0 END AS violations
+          FROM silver_credit_requests
+        sample_sql: >-
+          SELECT 'silver_credit_requests is empty' AS violation_detail
+
+      - name: credit_requests_unique_id
+        description: Credit request primary key id must be unique.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM (
+            SELECT id FROM silver_credit_requests GROUP BY id HAVING COUNT(*) > 1
+          )
+        sample_sql: >-
+          SELECT id, COUNT(*) AS duplicate_count
+          FROM silver_credit_requests
+          GROUP BY id
+          HAVING COUNT(*) > 1
+          LIMIT 50
+
+      - name: credit_requests_unique_idempotency_key
+        description: idempotency_key must be unique across all credit requests.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM (
+            SELECT idempotency_key
+            FROM silver_credit_requests
+            GROUP BY idempotency_key
+            HAVING COUNT(*) > 1
+          )
+        sample_sql: >-
+          SELECT idempotency_key, COUNT(*) AS duplicate_count
+          FROM silver_credit_requests
+          GROUP BY idempotency_key
+          HAVING COUNT(*) > 1
+          LIMIT 50
+
+      - name: credit_requests_id_format
+        description: Credit request id must match ^R-[0-9]+$.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_credit_requests
+          WHERE id IS NULL OR NOT regexp_matches(id, '^R-[0-9]+$')
+        sample_sql: >-
+          SELECT id, account_id, requested_vnd, status
+          FROM silver_credit_requests
+          WHERE id IS NULL OR NOT regexp_matches(id, '^R-[0-9]+$')
+          LIMIT 50
+
+      - name: credit_requests_non_empty_strings
+        description: id, account_id, reason, and idempotency_key must be non-null and non-empty.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_credit_requests
+          WHERE id IS NULL OR trim(id) = ''
+             OR account_id IS NULL OR trim(account_id) = ''
+             OR reason IS NULL OR trim(reason) = ''
+             OR idempotency_key IS NULL OR trim(idempotency_key) = ''
+        sample_sql: >-
+          SELECT id, account_id, reason, idempotency_key
+          FROM silver_credit_requests
+          WHERE id IS NULL OR trim(id) = ''
+             OR account_id IS NULL OR trim(account_id) = ''
+             OR reason IS NULL OR trim(reason) = ''
+             OR idempotency_key IS NULL OR trim(idempotency_key) = ''
+          LIMIT 50
+
+      - name: credit_requests_positive_amount
+        description: requested_vnd must be non-null and > 0.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_credit_requests
+          WHERE requested_vnd IS NULL OR requested_vnd <= 0
+        sample_sql: >-
+          SELECT id, account_id, requested_vnd, status
+          FROM silver_credit_requests
+          WHERE requested_vnd IS NULL OR requested_vnd <= 0
+          LIMIT 50
+
+      - name: credit_requests_valid_status
+        description: status must be one of submitted, approved, rejected.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_credit_requests
+          WHERE status IS NULL OR status NOT IN ('submitted', 'approved', 'rejected')
+        sample_sql: >-
+          SELECT id, account_id, status, requested_vnd
+          FROM silver_credit_requests
+          WHERE status IS NULL OR status NOT IN ('submitted', 'approved', 'rejected')
+          LIMIT 50
+
+      - name: credit_requests_account_fk_exists
+        description: Every credit request account_id must exist in silver_accounts.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_credit_requests cr
+          LEFT JOIN silver_accounts a ON cr.account_id = a.id
+          WHERE a.id IS NULL
+        sample_sql: >-
+          SELECT cr.id, cr.account_id, cr.requested_vnd, cr.status
+          FROM silver_credit_requests cr
+          LEFT JOIN silver_accounts a ON cr.account_id = a.id
+          WHERE a.id IS NULL
+          LIMIT 50
+
+  documents:
+    table: silver/documents
+    view: silver_documents
+    checks:
+      - name: documents_non_empty
+        description: silver_documents must contain at least one policy document.
+        sql: >-
+          SELECT CASE WHEN COUNT(*) = 0 THEN 1 ELSE 0 END AS violations
+          FROM silver_documents
+        sample_sql: >-
+          SELECT 'silver_documents is empty' AS violation_detail
+
+      - name: documents_unique_id
+        description: Document id must be unique.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM (
+            SELECT id FROM silver_documents GROUP BY id HAVING COUNT(*) > 1
+          )
+        sample_sql: >-
+          SELECT id, COUNT(*) AS duplicate_count
+          FROM silver_documents
+          GROUP BY id
+          HAVING COUNT(*) > 1
+          LIMIT 50
+
+      - name: documents_id_format
+        description: Document id must match ^DOC-[A-Z0-9]+-[0-9]+$.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_documents
+          WHERE id IS NULL OR NOT regexp_matches(id, '^DOC-[A-Z0-9]+-[0-9]+$')
+        sample_sql: >-
+          SELECT id, title, category, min_role
+          FROM silver_documents
+          WHERE id IS NULL OR NOT regexp_matches(id, '^DOC-[A-Z0-9]+-[0-9]+$')
+          LIMIT 50
+
+      - name: documents_non_empty_text
+        description: Document title and content must be non-null and non-empty.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_documents
+          WHERE title IS NULL OR trim(title) = ''
+             OR content IS NULL OR trim(content) = ''
+        sample_sql: >-
+          SELECT id, title, category, min_role
+          FROM silver_documents
+          WHERE title IS NULL OR trim(title) = ''
+             OR content IS NULL OR trim(content) = ''
+          LIMIT 50
+
+      - name: documents_valid_min_role
+        description: min_role must be one of viewer, analyst, admin.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_documents
+          WHERE min_role IS NULL OR min_role NOT IN ('viewer', 'analyst', 'admin')
+        sample_sql: >-
+          SELECT id, title, min_role
+          FROM silver_documents
+          WHERE min_role IS NULL OR min_role NOT IN ('viewer', 'analyst', 'admin')
+          LIMIT 50
+
+      - name: documents_valid_category
+        description: category must be one of credit, order, data, ops, privacy, agent, vendor.
+        sql: >-
+          SELECT COUNT(*) AS violations
+          FROM silver_documents
+          WHERE category IS NULL OR category NOT IN ('credit', 'order', 'data', 'ops', 'privacy', 'agent', 'vendor')
+        sample_sql: >-
+          SELECT id, title, category
+          FROM silver_documents
+          WHERE category IS NULL OR category NOT IN ('credit', 'order', 'data', 'ops', 'privacy', 'agent', 'vendor')
+          LIMIT 50
