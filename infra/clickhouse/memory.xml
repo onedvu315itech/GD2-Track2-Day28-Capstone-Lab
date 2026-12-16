@@ -1,0 +1,5 @@
+<clickhouse>
+  <max_server_memory_usage>750000000</max_server_memory_usage>
+  <max_concurrent_queries>32</max_concurrent_queries>
+  <mark_cache_size>67108864</mark_cache_size>
+</clickhouse>

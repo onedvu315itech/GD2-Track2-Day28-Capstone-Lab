@@ -1,0 +1,60 @@
+=== Checkpoint 6 Verification Report ===
+Timestamp (UTC): 2026-12-16T07:04:27Z
+
+--- Docker Compose Status ---
+NAME                            IMAGE                                                                     COMMAND                   SERVICE             CREATED         STATUS                          PORTS
+vin-day28-agent-api-1           vin-day28-agent-api:latest                                                "uvicorn app.main:ap…"    agent-api           14 hours ago    Up About a minute (healthy)     127.0.0.1:28101->8000/tcp
+vin-day28-airflow-init-1        apache/airflow:2.11.1-python3.11                                          "/bin/bash -c 'set -…"    airflow-init        16 hours ago    Exited (0) About a minute ago   
+vin-day28-airflow-scheduler-1   apache/airflow:2.11.1-python3.11                                          "/usr/bin/dumb-init …"    airflow-scheduler   16 hours ago    Up 7 minutes (healthy)          8080/tcp
+vin-day28-airflow-webserver-1   apache/airflow:2.11.1-python3.11                                          "/usr/bin/dumb-init …"    airflow-webserver   16 hours ago    Up 2 minutes (healthy)          127.0.0.1:28102->8080/tcp
+vin-day28-clickhouse-1          clickhouse/clickhouse-server:25.8.33.6-alpine                             "/entrypoint.sh"          clickhouse          14 hours ago    Up 7 minutes (healthy)          8123/tcp, 9000/tcp, 9009/tcp
+vin-day28-connect-1             quay.io/debezium/connect:3.2.0.Final                                      "/docker-entrypoint.…"    connect             18 hours ago    Up 7 minutes (healthy)          127.0.0.1:28115->8083/tcp
+vin-day28-grafana-1             grafana/grafana:12.1.1                                                    "/run.sh"                 grafana             14 hours ago    Up 7 minutes (healthy)          127.0.0.1:28105->3000/tcp
+vin-day28-kafka-1               apache/kafka:3.9.1                                                        "/__cacert_entrypoin…"    kafka               18 hours ago    Up 7 minutes (healthy)          9092/tcp
+vin-day28-langfuse-web-1        langfuse/langfuse:3.227.1                                                 "dumb-init -- ./web/…"    langfuse-web        2 hours ago     Up 7 minutes (healthy)          127.0.0.1:28109->3000/tcp
+vin-day28-langfuse-worker-1     langfuse/langfuse-worker:3.227.1                                          "dumb-init -- ./work…"    langfuse-worker     2 hours ago     Up About a minute (healthy)     3030/tcp
+vin-day28-litellm-1             ghcr.io/berriai/litellm:v1.111.0                                          "/bin/sh -c 'case \"$…"   litellm             14 hours ago    Up 7 minutes (healthy)          127.0.0.1:28108->4000/tcp
+vin-day28-mcp-actions-1         sha256:2d9f43291d335fed726ca8da886c75f47545983aced7a917183b863a1b7d836c   "uvicorn app:app --h…"    mcp-actions         16 hours ago    Up 7 minutes (healthy)          127.0.0.1:28114->8000/tcp
+vin-day28-mcp-data-1            sha256:f33e6d21bb8310d186c08df326da16fc5d61d27723dfc5af32a0607a84702f98   "uvicorn app:app --h…"    mcp-data            16 hours ago    Up 7 minutes (healthy)          127.0.0.1:28112->8000/tcp
+vin-day28-mcp-knowledge-1       sha256:3c7e60be847ca334863b2b6ae2c3400e0e07c7596e6c21096ec9ea1c46bfe18a   "uvicorn app:app --h…"    mcp-knowledge       16 hours ago    Up 7 minutes (healthy)          127.0.0.1:28113->8000/tcp
+vin-day28-minio-1               vin-day28-minio:2025-10-15                                                "minio server /data …"    minio               14 hours ago    Up 7 minutes (healthy)          127.0.0.1:28103->9000/tcp, 127.0.0.1:28104->9001/tcp
+vin-day28-minio-init-1          sha256:6a9f947b9d84d163fce03ed47eccbe699175f6d19ccb1cfba420c9d70034eadd   "/bin/sh -c 'set -eu…"    minio-init          16 hours ago    Exited (0) About a minute ago   
+vin-day28-pipeline-1            sha256:d672b6b3b841167674f3ff942287f77138c69bccdb6078f9c3c7d5f514c40184   "uvicorn app.main:ap…"    pipeline            16 hours ago    Up 7 minutes (healthy)          127.0.0.1:28116->8000/tcp
+vin-day28-postgres-1            pgvector/pgvector:pg16                                                    "docker-entrypoint.s…"    postgres            21 hours ago    Up 7 minutes (healthy)          5432/tcp
+vin-day28-prometheus-1          prom/prometheus:v3.5.0                                                    "/bin/sh /etc/promet…"    prometheus          14 hours ago    Up 7 minutes (healthy)          127.0.0.1:28106->9090/tcp
+vin-day28-qdrant-1              qdrant/qdrant:v1.20.3                                                     "./entrypoint.sh"         qdrant              14 hours ago    Up 7 minutes                    127.0.0.1:28107->6333/tcp
+vin-day28-redis-1               redis:7.2.11-alpine                                                       "docker-entrypoint.s…"    redis               14 hours ago    Up 7 minutes (healthy)          6379/tcp
+vin-day28-register-cdc-1        quay.io/debezium/connect:3.2.0.Final                                      "/bin/sh /config/reg…"    register-cdc        18 hours ago    Exited (0) About a minute ago   
+vin-day28-research-agent-1      sha256:49eb8a71ea23fceb204ae9a0bac7179d6859c523387bf2033d332a6b906a2aef   "uvicorn app:app --h…"    research-agent      16 hours ago    Up 7 minutes (healthy)          127.0.0.1:28111->8000/tcp
+vin-day28-sandbox-runner-1      sha256:ba001505e629f515e4bdc61ff67774030a43ed7e66c0b842df08a7f51163d08e   "uvicorn app:app --h…"    sandbox-runner      15 hours ago    Up 7 minutes (healthy)          8000/tcp
+vin-day28-vllm-embedding-1      vin-day28-embedding:latest                                                "uvicorn app:app --h…"    vllm-embedding      2 minutes ago   Up About a minute (healthy)     8000/tcp
+
+--- Verification Checks (5/5) ---
+[PASS] 1. Check 1: Prometheus 10/10 scrape targets up
+  - GET /api/v1/targets -> HTTP 200; 10/10 expected jobs up
+  - Targets: agent-api=up, litellm=up, pipeline=up, mcp-data=up, mcp-knowledge=up, mcp-actions=up, research-agent=up, sandbox-runner=up, qdrant=up, prometheus=up
+[PASS] 2. Check 2: Prometheus SLO rules loaded & no idle false positives
+  - GET /api/v1/rules -> HTTP 200; recording_rules=['day28:agent_availability_1h', 'day28:agent_latency_p95_5m', 'day28:pipeline_bronze_ok_15m']
+  - Alert states: {'ScrapeDown': 'inactive', 'PipelineStalled': 'inactive', 'PipelineErrors': 'inactive', 'AgentAvailabilityLow': 'inactive', 'AgentLatencyHigh': 'inactive'}
+  - Missing alerts: []; ScrapeDown inactive=True
+[PASS] 3. Check 3: Live alert firing & recovery (pipeline stop/start)
+  - docker compose stop pipeline -> rc=0
+  - ScrapeDown{job='pipeline'} observed state after stop: 'pending'
+  - docker compose start pipeline -> rc=0
+  - pipeline /health HTTP 200 after start: True
+  - ScrapeDown{job='pipeline'} cleared after start: True
+[PASS] 4. Check 4: Grafana health, datasource & provisioned >=12-panel dashboard
+  - GET /api/health -> HTTP 200 ({
+  "database": "ok",
+  "version": "12.1.1",
+  "commit": "df5de8219b41d1e639e003bf5f3a85913761d167"
+})
+  - GET /api/datasources/uid/prometheus -> HTTP 200, type='prometheus', url='http://prometheus:9090'
+  - GET /api/dashboards/uid/day28-overview -> HTTP 200, title='Vin Day 28 · Internal Data Assistant Overview', panels=14 (>=12)
+  - Grafana proxy query sum(up) -> HTTP 200, value=10.0 (>=10)
+[PASS] 5. Check 5: Langfuse live traces (agent-chat + tool span + LiteLLM)
+  - POST /chat (thread=cp6-trace-9c5ab4dc) -> HTTP 200, status='done', tool_calls=['read_crm']
+  - Trace detail id=dc485dd39ffa8e786f76a207bc4d5592 (HTTP 200): name='agent-chat' (agent_name_ok=True), observations=[('agent-chat', 'AGENT'), ('agent-chat', 'SPAN'), ('model', 'CHAIN'), ('ChatOpenAI', 'GENERATION'), ('tools', 'CHAIN'), ('read_crm', 'TOOL'), ('ChatOpenAI', 'GENERATION'), ('model', 'CHAIN')], tool_span_ok=True
+  - Recent LiteLLM trace found=True (name='litellm-call_mcp_tool')
+
+Summary: 5/5 checks passed.

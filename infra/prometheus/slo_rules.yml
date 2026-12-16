@@ -1,0 +1,65 @@
+groups:
+  - name: day28_slo_recording
+    interval: 15s
+    rules:
+      - record: day28:agent_availability_1h
+        expr: (sum(increase(day28_agent_chats_total{outcome!="error"}[1h])) or vector(1)) / clamp_min(sum(increase(day28_agent_chats_total[1h])), 1)
+
+      - record: day28:agent_latency_p95_5m
+        expr: histogram_quantile(0.95, sum by (le) (rate(day28_agent_chat_seconds_bucket[5m])))
+
+      - record: day28:pipeline_bronze_ok_15m
+        expr: sum(increase(day28_pipeline_steps_total{step="bronze",outcome="ok"}[15m]))
+
+  - name: day28_slo_alerts
+    interval: 15s
+    rules:
+      - alert: ScrapeDown
+        expr: up == 0
+        for: 15s
+        labels:
+          severity: critical
+          slo: availability
+        annotations:
+          summary: "Prometheus target {{ $labels.job }} is down"
+          description: "Scrape target {{ $labels.instance }} (job={{ $labels.job }}) has been unreachable for 15s."
+
+      - alert: PipelineStalled
+        expr: day28:pipeline_bronze_ok_15m == 0
+        for: 1m
+        labels:
+          severity: warning
+          slo: freshness
+        annotations:
+          summary: "CDC lakehouse bronze heartbeat stalled"
+          description: "No successful bronze step completed in the last 15 minutes. Check Airflow scheduler and pipeline service."
+
+      - alert: PipelineErrors
+        expr: sum(increase(day28_pipeline_steps_total{outcome=~"error|failed"}[10m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+          slo: reliability
+        annotations:
+          summary: "Pipeline step errors or contract failures detected"
+          description: "One or more pipeline steps finished with outcome error/failed in the last 10 minutes."
+
+      - alert: AgentAvailabilityLow
+        expr: day28:agent_availability_1h < 0.99 and sum(increase(day28_agent_chats_total[1h])) >= 10
+        for: 2m
+        labels:
+          severity: critical
+          slo: availability
+        annotations:
+          summary: "Agent API 1h availability below 99% SLO"
+          description: "Agent chat non-error ratio over 1h fell below 99% with at least 10 chat turns."
+
+      - alert: AgentLatencyHigh
+        expr: day28:agent_latency_p95_5m > 20 and sum(increase(day28_agent_chat_seconds_count[5m])) >= 5
+        for: 2m
+        labels:
+          severity: warning
+          slo: latency
+        annotations:
+          summary: "Agent API 5m p95 latency above 20s SLO"
+          description: "Agent chat p95 latency exceeded 20 seconds over the last 5 minutes with at least 5 requests."

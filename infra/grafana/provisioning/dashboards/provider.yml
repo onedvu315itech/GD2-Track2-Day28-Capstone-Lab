@@ -1,0 +1,15 @@
+apiVersion: 1
+
+providers:
+  - name: day28-capstone
+    orgId: 1
+    folder: "Day 28 Capstone"
+    folderUid: day28-capstone
+    type: file
+    disableDeletion: false
+    editable: true
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/provisioning/dashboards/json
+      foldersFromFilesStructure: false

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import logging
 import re
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -254,17 +256,39 @@ def _build_langfuse_callback(thread_key: str, user_sub: str) -> tuple[list[Any],
     try:
         from langfuse.callback import CallbackHandler as V2CallbackHandler  # type: ignore[import-not-found]
 
-        handler = V2CallbackHandler(
-            public_key=cfg["public_key"],
-            secret_key=cfg["secret_key"],
-            host=cfg["host"],
-            session_id=thread_key,
-            user_id=user_sub,
-        )
+        v2_kwargs: dict[str, Any] = {
+            "public_key": cfg["public_key"],
+            "secret_key": cfg["secret_key"],
+            "host": cfg["host"],
+            "session_id": thread_key,
+            "user_id": user_sub,
+        }
+        try:
+            sig = inspect.signature(V2CallbackHandler.__init__)
+            if "trace_name" in sig.parameters:
+                v2_kwargs["trace_name"] = "agent-chat"
+        except (TypeError, ValueError):
+            pass
+        handler = V2CallbackHandler(**v2_kwargs)
         return [handler], metadata
     except Exception:
         logger.debug("Langfuse callback unavailable; tracing skipped for this request.")
         return [], {}
+
+
+def _flush_langfuse_client() -> None:
+    """Flush Langfuse SDK v3 singleton client safely if configured and available."""
+    if not get_langfuse_config():
+        return
+    try:
+        from langfuse import get_client  # type: ignore[import-not-found]
+
+        client = get_client()
+        flush_fn = getattr(client, "flush", None)
+        if callable(flush_fn):
+            flush_fn()
+    except Exception:
+        pass
 
 
 def _flush_callbacks(callbacks: list[Any]) -> None:
@@ -275,6 +299,94 @@ def _flush_callbacks(callbacks: list[Any]) -> None:
                 flush_fn()
             except Exception:
                 pass
+    _flush_langfuse_client()
+
+
+def _update_langfuse_span(span: Any, output: dict[str, Any]) -> None:
+    """Safely record sanitized turn summary output on an active Langfuse v3 span."""
+    if span is None:
+        return
+    update_fn = getattr(span, "update", None)
+    if callable(update_fn):
+        try:
+            update_fn(output=output)
+        except Exception:
+            pass
+
+
+@contextlib.contextmanager
+def _langfuse_turn_context(
+    thread_key: str,
+    user_sub: str,
+    trace_input: dict[str, Any] | None = None,
+) -> Iterator[Any]:
+    """Wrap one chat/resume turn in a Langfuse v3 root span ('agent-chat').
+
+    Propagates `session_id=thread_key` and `user_id=user_sub` to nested LangChain/tool spans.
+    Silently degrades to a no-op if Langfuse is unconfigured, uninstalled, or unreachable,
+    while never suppressing exceptions raised by the wrapped turn itself.
+    """
+    cfg = get_langfuse_config()
+    if not cfg:
+        yield None
+        return
+
+    client: Any = None
+    span: Any = None
+    stack = contextlib.ExitStack()
+    try:
+        import langfuse as lf_mod  # type: ignore[import-not-found]
+
+        get_client_fn = getattr(lf_mod, "get_client", None)
+        if callable(get_client_fn):
+            client = get_client_fn()
+
+        if client is not None:
+            start_span = getattr(client, "start_as_current_span", None)
+            start_obs = getattr(client, "start_as_current_observation", None)
+            if callable(start_span):
+                span = stack.enter_context(start_span(name="agent-chat", input=trace_input))
+            elif callable(start_obs):
+                span = stack.enter_context(start_obs(as_type="span", name="agent-chat", input=trace_input))
+
+            propagate_fn = getattr(lf_mod, "propagate_attributes", None)
+            if callable(propagate_fn):
+                stack.enter_context(propagate_fn(session_id=thread_key, user_id=user_sub))
+
+            update_trace_fn = getattr(client, "update_current_trace", None)
+            if callable(update_trace_fn):
+                try:
+                    update_trace_fn(name="agent-chat", session_id=thread_key, user_id=user_sub)
+                except Exception:
+                    pass
+            elif span is not None and callable(getattr(span, "update_trace", None)):
+                try:
+                    span.update_trace(name="agent-chat", session_id=thread_key, user_id=user_sub)
+                except Exception:
+                    pass
+    except Exception:
+        logger.debug("Langfuse v3 root span unavailable; falling back to callback-only tracing.")
+        try:
+            stack.close()
+        except Exception:
+            pass
+        span = None
+        stack = contextlib.ExitStack()
+
+    try:
+        yield span
+    finally:
+        try:
+            stack.close()
+        except Exception:
+            pass
+        if client is not None:
+            flush_fn = getattr(client, "flush", None)
+            if callable(flush_fn):
+                try:
+                    flush_fn()
+                except Exception:
+                    pass
 
 
 def build_agent_tools(
@@ -686,6 +798,7 @@ class AgentService:
         config: dict[str, Any] = {
             "configurable": {"thread_id": thread_key},
             "recursion_limit": 25,
+            "run_name": "agent-chat",
         }
         if callbacks:
             config["callbacks"] = callbacks
@@ -761,14 +874,27 @@ class AgentService:
         tracker = RequestTracker()
         start = time.monotonic()
         callbacks: list[Any] = []
+        safe_trace_input = {
+            "thread_id": thread_id,
+            "message": sanitize_error_text(message)[:500],
+        }
         try:
             graph = self._build_graph_for_user(user_claims, user_jwt, tracker)
-            config, callbacks = self._build_invoke_config(thread_key, sub)
-            result = graph.invoke(
-                {"messages": [HumanMessage(content=message)]},
-                config=config,
-            )
-            response = self._finalize_turn(graph, result, config, thread_id, tracker)
+            with _langfuse_turn_context(thread_key, sub, trace_input=safe_trace_input) as lf_span:
+                config, callbacks = self._build_invoke_config(thread_key, sub)
+                result = graph.invoke(
+                    {"messages": [HumanMessage(content=message)]},
+                    config=config,
+                )
+                response = self._finalize_turn(graph, result, config, thread_id, tracker)
+                _update_langfuse_span(
+                    lf_span,
+                    {
+                        "status": response["status"],
+                        "tool_calls": list(response.get("tool_calls") or []),
+                        "denied_tools": list(response.get("denied_tools") or []),
+                    },
+                )
             AGENT_CHATS_TOTAL.labels(outcome=response["status"]).inc()
             return response
         except Exception:
@@ -799,11 +925,14 @@ class AgentService:
         tracker = RequestTracker()
         start = time.monotonic()
         callbacks: list[Any] = []
+        safe_trace_input = {
+            "action": "resume",
+            "thread_id": thread_id,
+            "approve": bool(approve),
+        }
         try:
             graph = self._build_graph_for_user(user_claims, user_jwt, tracker)
-            config, callbacks = self._build_invoke_config(thread_key, sub)
-
-            pre_state = graph.get_state(config)
+            pre_state = graph.get_state({"configurable": {"thread_id": thread_key}})
             if extract_pending_interrupt(None, pre_state) is None:
                 raise NoPendingInterruptError(f"Thread {thread_id!r} has no pending approval interrupt")
 
@@ -812,8 +941,18 @@ class AgentService:
                 "by": sub,
                 "approver_jwt": user_jwt,
             }
-            result = graph.invoke(Command(resume=resume_payload), config=config)
-            response = self._finalize_turn(graph, result, config, thread_id, tracker)
+            with _langfuse_turn_context(thread_key, sub, trace_input=safe_trace_input) as lf_span:
+                config, callbacks = self._build_invoke_config(thread_key, sub)
+                result = graph.invoke(Command(resume=resume_payload), config=config)
+                response = self._finalize_turn(graph, result, config, thread_id, tracker)
+                _update_langfuse_span(
+                    lf_span,
+                    {
+                        "status": response["status"],
+                        "tool_calls": list(response.get("tool_calls") or []),
+                        "denied_tools": list(response.get("denied_tools") or []),
+                    },
+                )
             AGENT_CHATS_TOTAL.labels(outcome=response["status"]).inc()
             return response
         except (ThreadNotFoundError, NoPendingInterruptError):

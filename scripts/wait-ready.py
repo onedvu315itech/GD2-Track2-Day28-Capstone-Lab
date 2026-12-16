@@ -35,6 +35,12 @@ HEALTHCHECK_SERVICES = frozenset(
         "research-agent",
         "sandbox-runner",
         "agent-api",
+        "clickhouse",
+        "redis",
+        "langfuse-web",
+        "langfuse-worker",
+        "prometheus",
+        "grafana",
     }
 )
 

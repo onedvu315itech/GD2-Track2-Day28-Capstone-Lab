@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Checkpoint 1, 2, 3, 4 & 5 Infrastructure and write redacted evidence files."""
+"""Verify Checkpoint 1, 2, 3, 4, 5 & 6 Infrastructure and write redacted evidence files."""
 
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ DEFAULT_CP2_EVIDENCE_FILE = REPO_ROOT / "evidence" / "cp2-cdc.txt"
 DEFAULT_CP3_EVIDENCE_FILE = REPO_ROOT / "evidence" / "cp3-lakehouse.txt"
 DEFAULT_CP4_EVIDENCE_FILE = REPO_ROOT / "evidence" / "cp4-mcp-a2a.txt"
 DEFAULT_CP5_EVIDENCE_FILE = REPO_ROOT / "evidence" / "cp5-agent.txt"
+DEFAULT_CP6_EVIDENCE_FILE = REPO_ROOT / "evidence" / "cp6-observability.txt"
 DEFAULT_DOCS_FILE = REPO_ROOT / "data" / "documents.json"
 
 MINIO_URL = "http://127.0.0.1:28103"
@@ -45,9 +46,31 @@ RESEARCH_AGENT_URL = "http://127.0.0.1:28111"
 MCP_DATA_URL = "http://127.0.0.1:28112"
 MCP_KNOWLEDGE_URL = "http://127.0.0.1:28113"
 MCP_ACTIONS_URL = "http://127.0.0.1:28114"
+PROMETHEUS_URL = "http://127.0.0.1:28106"
+GRAFANA_URL = "http://127.0.0.1:28105"
+LANGFUSE_URL = "http://127.0.0.1:28109"
 CONNECTOR_NAME = "vin-day28-pg-cdc"
 DAG_CDC_ID = "dag_lakehouse_cdc"
 DAG_DOCS_ID = "dag_documents_qdrant"
+CP6_EXPECTED_JOBS: tuple[str, ...] = (
+    "agent-api",
+    "litellm",
+    "pipeline",
+    "mcp-data",
+    "mcp-knowledge",
+    "mcp-actions",
+    "research-agent",
+    "sandbox-runner",
+    "qdrant",
+    "prometheus",
+)
+CP6_EXPECTED_ALERTS: tuple[str, ...] = (
+    "ScrapeDown",
+    "PipelineStalled",
+    "PipelineErrors",
+    "AgentAvailabilityLow",
+    "AgentLatencyHigh",
+)
 CP4_EXPECTED_TOOLS: tuple[str, ...] = (
     "describe_dataset",
     "read_crm",
@@ -65,6 +88,8 @@ REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(Bearer\s+)[^\s\"']+"), r"\1[REDACTED]"),
     (re.compile(r"(Basic\s+)[A-Za-z0-9+/=]+"), r"\1[REDACTED]"),
     (re.compile(r"(api-key:\s*)[^\s\"']+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"\bpk-lf-(?:\[REDACTED\]|[A-Za-z0-9_-]+)"), "[REDACTED]"),
+    (re.compile(r"\bsk-lf-(?:\[REDACTED\]|[A-Za-z0-9_-]+)"), "[REDACTED]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "[REDACTED]"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED]"),
     (re.compile(r"(postgresql://)[^:\s]+:[^@\s]+@"), r"\1[REDACTED]@"),
@@ -3852,6 +3877,519 @@ def run_checkpoint_5(
     )
 
 
+def _run_compose_cmd(
+    args: list[str],
+    project_dir: Path = REPO_ROOT,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["docker", "compose", *args],
+        cwd=project_dir,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+
+
+def _count_grafana_panels(panels: Any) -> int:
+    """Count non-row Grafana panels recursively."""
+    if not isinstance(panels, list):
+        return 0
+    total = 0
+    for item in panels:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("type") or "").lower() == "row":
+            total += _count_grafana_panels(item.get("panels"))
+        else:
+            total += 1
+    return total
+
+
+def check_cp6_prometheus_targets(
+    prometheus_url: str = PROMETHEUS_URL,
+    timeout: float = 30.0,
+    poll_interval: float = 2.0,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> CheckResult:
+    """CP6 Check 1: Poll Prometheus /api/v1/targets until all 10 expected jobs are up."""
+    name = "Check 1: Prometheus 10/10 scrape targets up"
+    url = f"{prometheus_url.rstrip('/')}/api/v1/targets"
+    deadline = time.monotonic() + timeout
+    job_health: dict[str, str] = {}
+    last_status = 0
+    last_err = ""
+
+    while True:
+        try:
+            st, body = http_request("GET", url, timeout=15.0, urlopen=urlopen)
+            last_status = st
+            if st == 200:
+                parsed = _safe_json_loads(body)
+                active = ((parsed.get("data") or {}).get("activeTargets") or [])
+                job_health = {}
+                for target in active:
+                    if not isinstance(target, dict):
+                        continue
+                    labels = target.get("labels") or {}
+                    job = str(labels.get("job") or "").strip()
+                    health = str(target.get("health") or "").strip().lower()
+                    if job:
+                        # If multiple targets exist for a job, only keep "up" if all are up.
+                        prev = job_health.get(job)
+                        if prev is None or prev == "up":
+                            job_health[job] = health
+                up_expected = [j for j in CP6_EXPECTED_JOBS if job_health.get(j) == "up"]
+                if len(up_expected) == len(CP6_EXPECTED_JOBS):
+                    summary = ", ".join(f"{j}={job_health.get(j, 'missing')}" for j in CP6_EXPECTED_JOBS)
+                    return CheckResult(
+                        name=name,
+                        passed=True,
+                        details=[
+                            f"GET /api/v1/targets -> HTTP {st}; {len(up_expected)}/{len(CP6_EXPECTED_JOBS)} expected jobs up",
+                            f"Targets: {summary}",
+                        ],
+                    )
+            else:
+                last_err = body[:200]
+        except Exception as exc:
+            last_err = str(exc)
+
+        if time.monotonic() >= deadline:
+            break
+        sleep_fn(poll_interval)
+
+    up_expected = [j for j in CP6_EXPECTED_JOBS if job_health.get(j) == "up"]
+    missing_or_down = [f"{j}={job_health.get(j, 'missing')}" for j in CP6_EXPECTED_JOBS if job_health.get(j) != "up"]
+    details = [
+        f"GET /api/v1/targets -> HTTP {last_status}; {len(up_expected)}/{len(CP6_EXPECTED_JOBS)} expected jobs up",
+        f"Not up: {missing_or_down}",
+    ]
+    if last_err:
+        details.append(f"Last error: {last_err}")
+    return CheckResult(name=name, passed=False, details=details)
+
+
+def check_cp6_prometheus_rules(
+    prometheus_url: str = PROMETHEUS_URL,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> CheckResult:
+    """CP6 Check 2: Verify all 5 SLO alert rules are loaded and ScrapeDown is inactive."""
+    name = "Check 2: Prometheus SLO rules loaded & no idle false positives"
+    url = f"{prometheus_url.rstrip('/')}/api/v1/rules"
+    try:
+        st, body = http_request("GET", url, timeout=15.0, urlopen=urlopen)
+    except Exception as exc:
+        return CheckResult(name=name, passed=False, details=[f"GET /api/v1/rules failed: {exc}"])
+
+    if st != 200:
+        return CheckResult(name=name, passed=False, details=[f"GET /api/v1/rules -> HTTP {st}: {body[:200]}"])
+
+    parsed = _safe_json_loads(body)
+    groups = ((parsed.get("data") or {}).get("groups") or [])
+    alert_states: dict[str, str] = {}
+    recording_rules: list[str] = []
+    for grp in groups:
+        if not isinstance(grp, dict):
+            continue
+        for rule in grp.get("rules") or []:
+            if not isinstance(rule, dict):
+                continue
+            rtype = str(rule.get("type") or "").lower()
+            rname = str(rule.get("name") or "").strip()
+            if rtype == "alerting" and rname:
+                alert_states[rname] = str(rule.get("state") or "").lower()
+            elif rtype == "recording" and rname:
+                recording_rules.append(rname)
+
+    missing_alerts = [a for a in CP6_EXPECTED_ALERTS if a not in alert_states]
+    scrape_down_inactive = alert_states.get("ScrapeDown") == "inactive"
+    passed = (len(missing_alerts) == 0) and scrape_down_inactive
+    return CheckResult(
+        name=name,
+        passed=passed,
+        details=[
+            f"GET /api/v1/rules -> HTTP {st}; recording_rules={sorted(recording_rules)}",
+            f"Alert states: { {a: alert_states.get(a, 'missing') for a in CP6_EXPECTED_ALERTS} }",
+            f"Missing alerts: {missing_alerts}; ScrapeDown inactive={scrape_down_inactive}",
+        ],
+    )
+
+
+def _find_pipeline_scrape_down_state(
+    prometheus_url: str,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> tuple[int, str | None]:
+    """Return (http_status, alert_state_or_None) for ScrapeDown{job='pipeline'}."""
+    st, body = http_request("GET", f"{prometheus_url.rstrip('/')}/api/v1/alerts", timeout=15.0, urlopen=urlopen)
+    if st != 200:
+        return st, None
+    parsed = _safe_json_loads(body)
+    alerts = ((parsed.get("data") or {}).get("alerts") or [])
+    for alert in alerts:
+        if not isinstance(alert, dict):
+            continue
+        labels = alert.get("labels") or {}
+        if str(labels.get("alertname") or "") == "ScrapeDown" and str(labels.get("job") or "") == "pipeline":
+            state = str(alert.get("state") or "").lower()
+            if state in ("pending", "firing"):
+                return st, state
+    return st, None
+
+
+def check_cp6_alert_fire_and_recover(
+    prometheus_url: str = PROMETHEUS_URL,
+    pipeline_url: str = PIPELINE_URL,
+    timeout: float = 45.0,
+    poll_interval: float = 2.0,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    compose_cmd_fn: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+) -> CheckResult:
+    """CP6 Check 3: Stop pipeline -> ScrapeDown pending/firing -> start pipeline -> recovers."""
+    name = "Check 3: Live alert firing & recovery (pipeline stop/start)"
+    run_compose = compose_cmd_fn or _run_compose_cmd
+    details: list[str] = []
+
+    stopped = False
+    fired_state: str | None = None
+    start_ok = False
+    health_ok = False
+    recovered = False
+
+    try:
+        stop_proc = run_compose(["stop", "pipeline"])
+        stopped = stop_proc.returncode == 0
+        details.append(f"docker compose stop pipeline -> rc={stop_proc.returncode}")
+        if not stopped:
+            details.append(f"stop stderr: {stop_proc.stderr.strip()[:200]}")
+            return CheckResult(name=name, passed=False, details=details)
+
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                _, st_alert = _find_pipeline_scrape_down_state(prometheus_url, urlopen=urlopen)
+                if st_alert in ("pending", "firing"):
+                    fired_state = st_alert
+                    break
+            except Exception:
+                pass
+            if time.monotonic() >= deadline:
+                break
+            sleep_fn(poll_interval)
+
+        details.append(f"ScrapeDown{{job='pipeline'}} observed state after stop: {fired_state!r}")
+    finally:
+        if stopped:
+            start_proc = run_compose(["start", "pipeline"])
+            start_ok = start_proc.returncode == 0
+            details.append(f"docker compose start pipeline -> rc={start_proc.returncode}")
+
+            health_deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    h_st, _ = http_request("GET", f"{pipeline_url.rstrip('/')}/health", timeout=5.0, urlopen=urlopen)
+                    if h_st == 200:
+                        health_ok = True
+                        break
+                except Exception:
+                    pass
+                if time.monotonic() >= health_deadline:
+                    break
+                sleep_fn(poll_interval)
+            details.append(f"pipeline /health HTTP 200 after start: {health_ok}")
+
+            rec_deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    a_st, st_alert = _find_pipeline_scrape_down_state(prometheus_url, urlopen=urlopen)
+                    if a_st == 200 and st_alert is None:
+                        recovered = True
+                        break
+                except Exception:
+                    pass
+                if time.monotonic() >= rec_deadline:
+                    break
+                sleep_fn(poll_interval)
+            details.append(f"ScrapeDown{{job='pipeline'}} cleared after start: {recovered}")
+
+    passed = all([stopped, fired_state in ("pending", "firing"), start_ok, health_ok, recovered])
+    return CheckResult(name=name, passed=passed, details=details)
+
+
+def check_cp6_grafana_dashboard_and_query(
+    env_vals: dict[str, str],
+    grafana_url: str = GRAFANA_URL,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> CheckResult:
+    """CP6 Check 4: Verify Grafana health, prometheus datasource, >=12-panel dashboard & live query."""
+    name = "Check 4: Grafana health, datasource & provisioned >=12-panel dashboard"
+    admin_pw = env_vals.get("ANALYST_PASSWORD", "")
+    if not admin_pw:
+        return CheckResult(name=name, passed=False, details=["Missing ANALYST_PASSWORD in .env"])
+
+    base = grafana_url.rstrip("/")
+    auth_headers = build_basic_auth_header("admin", admin_pw)
+    details: list[str] = []
+
+    st_h, body_h = http_request("GET", f"{base}/api/health", timeout=15.0, urlopen=urlopen)
+    health_ok = st_h == 200
+    details.append(f"GET /api/health -> HTTP {st_h} ({body_h[:120].strip()})")
+
+    st_ds, body_ds = http_request(
+        "GET",
+        f"{base}/api/datasources/uid/prometheus",
+        headers=auth_headers,
+        timeout=15.0,
+        urlopen=urlopen,
+    )
+    ds_ok = st_ds == 200
+    ds_json = _safe_json_loads(body_ds)
+    details.append(
+        f"GET /api/datasources/uid/prometheus -> HTTP {st_ds}, type={ds_json.get('type')!r}, url={ds_json.get('url')!r}"
+    )
+
+    st_db, body_db = http_request(
+        "GET",
+        f"{base}/api/dashboards/uid/day28-overview",
+        headers=auth_headers,
+        timeout=15.0,
+        urlopen=urlopen,
+    )
+    db_json = _safe_json_loads(body_db)
+    dashboard = db_json.get("dashboard") if isinstance(db_json.get("dashboard"), dict) else {}
+    panel_count = _count_grafana_panels(dashboard.get("panels"))
+    db_ok = st_db == 200 and panel_count >= 12
+    details.append(
+        f"GET /api/dashboards/uid/day28-overview -> HTTP {st_db}, title={dashboard.get('title')!r}, panels={panel_count} (>=12)"
+    )
+
+    query_qs = urllib.parse.urlencode({"query": "sum(up)"})
+    st_q, body_q = http_request(
+        "GET",
+        f"{base}/api/datasources/proxy/uid/prometheus/api/v1/query?{query_qs}",
+        headers=auth_headers,
+        timeout=15.0,
+        urlopen=urlopen,
+    )
+    q_json = _safe_json_loads(body_q)
+    sum_up_val: float | None = None
+    if st_q == 200 and q_json.get("status") == "success":
+        results = ((q_json.get("data") or {}).get("result") or [])
+        if results and isinstance(results[0], dict):
+            val_pair = results[0].get("value")
+            if isinstance(val_pair, list) and len(val_pair) >= 2:
+                try:
+                    sum_up_val = float(val_pair[1])
+                except (TypeError, ValueError):
+                    sum_up_val = None
+    query_ok = st_q == 200 and sum_up_val is not None and sum_up_val >= 10.0
+    details.append(f"Grafana proxy query sum(up) -> HTTP {st_q}, value={sum_up_val} (>=10)")
+
+    return CheckResult(name=name, passed=all([health_ok, ds_ok, db_ok, query_ok]), details=details)
+
+
+def check_cp6_langfuse_traces(
+    env_vals: dict[str, str],
+    agent_url: str = AGENT_API_URL,
+    langfuse_url: str = LANGFUSE_URL,
+    timeout: float = 30.0,
+    poll_interval: float = 2.0,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> CheckResult:
+    """CP6 Check 5: Verify agent-chat trace + tool span + LiteLLM trace in Langfuse."""
+    name = "Check 5: Langfuse live traces (agent-chat + tool span + LiteLLM)"
+    analyst_pw = env_vals.get("ANALYST_PASSWORD", "")
+    langfuse_pw = env_vals.get("LANGFUSE_DB_PASSWORD", "")
+    if not (analyst_pw and langfuse_pw):
+        return CheckResult(
+            name=name,
+            passed=False,
+            details=["Missing ANALYST_PASSWORD or LANGFUSE_DB_PASSWORD in .env"],
+        )
+
+    st_login, login_data = agent_login("analyst", analyst_pw, agent_url=agent_url, urlopen=urlopen)
+    token = str(login_data.get("access_token") or "")
+    if st_login != 200 or not token:
+        return CheckResult(name=name, passed=False, details=[f"analyst login failed: HTTP {st_login}"])
+
+    details: list[str] = []
+    thread_id = f"cp6-trace-{uuid.uuid4().hex[:8]}"
+    session_id = f"analyst:{thread_id}"
+
+    st_chat, chat_data = agent_chat(
+        "Hạn mức tín dụng của C-1001 là bao nhiêu?",
+        token,
+        thread_id=thread_id,
+        agent_url=agent_url,
+        urlopen=urlopen,
+    )
+    chat_ok = st_chat == 200 and chat_data.get("status") == "done"
+    details.append(
+        f"POST /chat (thread={thread_id}) -> HTTP {st_chat}, status={chat_data.get('status')!r}, "
+        f"tool_calls={chat_data.get('tool_calls')}"
+    )
+    if not chat_ok:
+        return CheckResult(name=name, passed=False, details=details)
+
+    lf_base = langfuse_url.rstrip("/")
+    lf_headers = build_basic_auth_header(f"pk-lf-{langfuse_pw}", f"sk-lf-{langfuse_pw}")
+
+    # 1. Poll for the session trace
+    trace_entry: dict[str, Any] | None = None
+    sess_qs = urllib.parse.urlencode({"sessionId": session_id})
+    deadline = time.monotonic() + timeout
+    while True:
+        st_tr, body_tr = http_request(
+            "GET",
+            f"{lf_base}/api/public/traces?{sess_qs}",
+            headers=lf_headers,
+            timeout=15.0,
+            urlopen=urlopen,
+        )
+        if st_tr == 200:
+            tr_json = _safe_json_loads(body_tr)
+            traces = tr_json.get("data") or []
+            dict_traces = [t for t in traces if isinstance(t, dict)]
+            if dict_traces:
+                # Prefer a trace explicitly named agent-chat if present.
+                preferred = [t for t in dict_traces if "agent-chat" in str(t.get("name") or "").lower()]
+                trace_entry = preferred[0] if preferred else dict_traces[0]
+                break
+        if time.monotonic() >= deadline:
+            break
+        sleep_fn(poll_interval)
+
+    if trace_entry is None or not trace_entry.get("id"):
+        details.append(f"No Langfuse trace arrived for sessionId={session_id!r} within {timeout:.0f}s")
+        return CheckResult(name=name, passed=False, details=details)
+
+    trace_id = str(trace_entry["id"])
+    st_det = 0
+    trace_name = ""
+    obs_summary: list[tuple[str, str]] = []
+    agent_name_ok = False
+    tool_span_ok = False
+    while True:
+        st_det, body_det = http_request(
+            "GET",
+            f"{lf_base}/api/public/traces/{urllib.parse.quote(trace_id, safe='')}",
+            headers=lf_headers,
+            timeout=15.0,
+            urlopen=urlopen,
+        )
+        det_json = _safe_json_loads(body_det)
+        trace_name = str(det_json.get("name") or trace_entry.get("name") or "")
+        observations = det_json.get("observations") if isinstance(det_json.get("observations"), list) else []
+        if not observations:
+            obs_qs = urllib.parse.urlencode({"traceId": trace_id})
+            st_obs, body_obs = http_request(
+                "GET",
+                f"{lf_base}/api/public/observations?{obs_qs}",
+                headers=lf_headers,
+                timeout=15.0,
+                urlopen=urlopen,
+            )
+            if st_obs == 200:
+                obs_json = _safe_json_loads(body_obs)
+                if isinstance(obs_json.get("data"), list):
+                    observations = obs_json["data"]
+
+        obs_summary = [
+            (str(o.get("name") or ""), str(o.get("type") or ""))
+            for o in observations
+            if isinstance(o, dict)
+        ]
+        agent_name_ok = ("agent-chat" in trace_name.lower()) or any(
+            "agent-chat" in oname.lower() for oname, _ in obs_summary
+        )
+        tool_span_ok = any(
+            ("read_crm" in oname.lower()) or (otype.upper() == "TOOL")
+            for oname, otype in obs_summary
+        )
+        if (agent_name_ok and tool_span_ok) or time.monotonic() >= deadline:
+            break
+        sleep_fn(poll_interval)
+
+    details.append(
+        f"Trace detail id={trace_id} (HTTP {st_det}): name={trace_name!r} (agent_name_ok={agent_name_ok}), "
+        f"observations={obs_summary[:10]}, tool_span_ok={tool_span_ok}"
+    )
+
+    # 2. Verify a LiteLLM trace is also recorded in recent traces
+    litellm_trace_name = ""
+    litellm_deadline = time.monotonic() + min(15.0, timeout)
+    while True:
+        st_all, body_all = http_request(
+            "GET",
+            f"{lf_base}/api/public/traces?limit=25",
+            headers=lf_headers,
+            timeout=15.0,
+            urlopen=urlopen,
+        )
+        if st_all == 200:
+            all_traces = (_safe_json_loads(body_all).get("data") or [])
+            for tr in all_traces:
+                if not isinstance(tr, dict):
+                    continue
+                tname = str(tr.get("name") or "")
+                if "litellm" in tname.lower():
+                    litellm_trace_name = tname
+                    break
+            if litellm_trace_name:
+                break
+        if time.monotonic() >= litellm_deadline:
+            break
+        sleep_fn(poll_interval)
+
+    litellm_ok = bool(litellm_trace_name)
+    details.append(f"Recent LiteLLM trace found={litellm_ok} (name={litellm_trace_name!r})")
+
+    passed = all([chat_ok, st_det == 200, agent_name_ok, tool_span_ok, litellm_ok])
+    return CheckResult(name=name, passed=passed, details=details)
+
+
+def run_checkpoint_6(
+    evidence_file: Path = DEFAULT_CP6_EVIDENCE_FILE,
+    env_file: Path = DEFAULT_ENV_FILE,
+    llm_env_file: Path = DEFAULT_LLM_ENV_FILE,
+    keys_file: Path = DEFAULT_KEYS_FILE,
+) -> tuple[bool, str]:
+    """Run all 5 Checkpoint 6 checks, redact secrets, write evidence, and verify zero leaks."""
+    env_vals = parse_env_file(env_file)
+    secrets = collect_secrets((env_file, llm_env_file, keys_file))
+
+    ps_proc = subprocess.run(
+        ["docker", "compose", "ps", "-a"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    compose_ps_output = ps_proc.stdout or ps_proc.stderr
+
+    results = [
+        check_cp6_prometheus_targets(),
+        check_cp6_prometheus_rules(),
+        check_cp6_alert_fire_and_recover(),
+        check_cp6_grafana_dashboard_and_query(env_vals),
+        check_cp6_langfuse_traces(env_vals),
+    ]
+
+    return _write_redacted_evidence(
+        results=results,
+        compose_ps_output=compose_ps_output,
+        evidence_file=evidence_file,
+        secrets=secrets,
+        checkpoint=6,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Verify live Checkpoint infrastructure and write redacted evidence."
@@ -3860,7 +4398,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--checkpoint",
         type=int,
         default=1,
-        help="Checkpoint number to verify (1, 2, 3, 4, or 5; default: 1).",
+        help="Checkpoint number to verify (1, 2, 3, 4, 5, or 6; default: 1).",
     )
     parser.add_argument(
         "--evidence",
@@ -3869,7 +4407,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Output evidence file path (default: evidence/cp1-core.txt for CP1, "
             "evidence/cp2-cdc.txt for CP2, evidence/cp3-lakehouse.txt for CP3, "
-            "evidence/cp4-mcp-a2a.txt for CP4, evidence/cp5-agent.txt for CP5)."
+            "evidence/cp4-mcp-a2a.txt for CP4, evidence/cp5-agent.txt for CP5, "
+            "evidence/cp6-observability.txt for CP6)."
         ),
     )
     return parser
@@ -3877,9 +4416,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.checkpoint not in (1, 2, 3, 4, 5):
+    if args.checkpoint not in (1, 2, 3, 4, 5, 6):
         print(
-            f"ERROR: Unsupported checkpoint {args.checkpoint}; supported checkpoints are 1, 2, 3, 4, and 5.",
+            f"ERROR: Unsupported checkpoint {args.checkpoint}; supported checkpoints are 1, 2, 3, 4, 5, and 6.",
             file=sys.stderr,
         )
         return 2
@@ -3890,6 +4429,7 @@ def main(argv: list[str] | None = None) -> int:
         3: DEFAULT_CP3_EVIDENCE_FILE,
         4: DEFAULT_CP4_EVIDENCE_FILE,
         5: DEFAULT_CP5_EVIDENCE_FILE,
+        6: DEFAULT_CP6_EVIDENCE_FILE,
     }
     if args.evidence is None:
         evidence_path = default_evidence_by_cp[args.checkpoint]
@@ -3907,8 +4447,10 @@ def main(argv: list[str] | None = None) -> int:
             all_passed, report = run_checkpoint_3(evidence_file=evidence_path)
         elif args.checkpoint == 4:
             all_passed, report = run_checkpoint_4(evidence_file=evidence_path)
-        else:
+        elif args.checkpoint == 5:
             all_passed, report = run_checkpoint_5(evidence_file=evidence_path)
+        else:
+            all_passed, report = run_checkpoint_6(evidence_file=evidence_path)
     except Exception as exc:
         print(f"ERROR: Verification aborted: {exc}", file=sys.stderr)
         return 1
