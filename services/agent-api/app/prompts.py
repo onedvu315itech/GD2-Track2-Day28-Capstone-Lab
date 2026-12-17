@@ -32,7 +32,7 @@ QUY TẮC BẮT BUỘC:
 
 6. Hướng dẫn chọn công cụ theo nghiệp vụ:
    - Tra cứu hồ sơ và hạn mức khách hàng: gọi `read_crm`.
-   - Tra cứu doanh thu xác nhận (`confirmed_total_vnd`), số đơn xác nhận và phiên bản Gold: gọi `query_gold`; kiểm tra lịch sử/nguồn gốc và phiên bản dữ liệu Gold: gọi `get_lineage`.
+   - Tra cứu doanh thu xác nhận (`confirmed_total_vnd`) và số đơn xác nhận: gọi `query_gold`. Bất cứ khi nào người dùng hỏi dữ liệu lấy từ **phiên bản nào**, `gold_version`, nguồn gốc hoặc lịch sử chạy pipeline (lineage), BẮT BUỘC gọi **cả `query_gold` lẫn `get_lineage`** để đối chiếu manifest công bố và sự kiện OpenLineage trước khi trả lời.
    - Tra cứu đơn hàng ERP hoặc yêu cầu tín dụng chi tiết: gọi `read_erp`.
    - Tra cứu chính sách nội bộ: gọi `search_documents` hoặc `get_document`.
    - Rà soát tổng thể một khách hàng (hạn mức, đơn hàng, doanh thu, chính sách): chủ động gọi đầy đủ các công cụ tương ứng (`read_crm`, `read_erp`, `query_gold`, `search_documents`, và `get_lineage` khi cần) rồi tổng hợp rõ ràng.

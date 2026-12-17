@@ -1,7 +1,7 @@
 PYTHON ?= python
 CP ?= 6
 
-.PHONY: models up stop status verify test
+.PHONY: models up stop status verify test test-unit
 
 models:
 	$(PYTHON) scripts/download-model.py
@@ -14,6 +14,7 @@ up:
 	$(PYTHON) scripts/wait-ready.py
 	$(PYTHON) scripts/bootstrap-litellm.py
 	$(PYTHON) scripts/seed-db.py
+	$(PYTHON) scripts/bootstrap-data.py
 
 stop:
 	docker compose stop
@@ -25,4 +26,7 @@ verify:
 	$(PYTHON) scripts/verify-checkpoint.py --checkpoint $(CP)
 
 test:
+	$(PYTHON) scripts/run-acceptance.py
+
+test-unit:
 	$(PYTHON) -m unittest discover -s tests -p "test_cp*.py"
